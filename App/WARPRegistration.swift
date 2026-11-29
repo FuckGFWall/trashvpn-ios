@@ -31,7 +31,7 @@ struct WARPRegistration: WARPRegistering {
             await progress(.init(stage: .registered, fraction: PreparationProgress.registrationMilestone, title: "注册身份已就绪", detail: "复用已注册的 \(kind.label) 身份"))
             return existing
         }
-        await progress(.init(stage: .credentials, fraction: 0.07, title: existing == nil ? "生成本机密钥" : "恢复未完成的注册", detail: "密钥只保存在本机共享钥匙串"))
+        await progress(.init(stage: .credentials, fraction: 0.06, title: existing == nil ? "生成本机密钥" : "恢复未完成的注册", detail: "密钥只保存在本机共享钥匙串"))
         var account = existing ?? .make(kind: kind)
         guard account.kind == kind else { throw WARPError.message("注册协议不匹配。") }
         try checkpoint(account)
@@ -48,7 +48,7 @@ struct WARPRegistration: WARPRegistering {
                     "model": "PC", "serial_number": UUID().uuidString.prefix(8).description,
                     "os_version": "10", "key_type": "curve25519", "tunnel_type": "wireguard", "locale": "en_US"]
             } else { payload = ["key": key] }
-            await progress(.init(stage: .registering, fraction: 0.16, title: "向 Cloudflare 创建注册", detail: "正在提交 \(kind.label) 设备公钥"))
+            await progress(.init(stage: .registering, fraction: 0.12, title: "向 Cloudflare 创建注册", detail: "正在提交 \(kind.label) 设备公钥"))
             let response = try await request(url: base, method: "POST", token: nil, kind: kind, payload: payload)
             account = try Self.apply(response, to: account, requireIdentity: true)
             account.state = .enrolling
@@ -56,14 +56,14 @@ struct WARPRegistration: WARPRegistering {
             try checkpoint(account)
         }
         try Task.checkCancellation()
-        await progress(.init(stage: .enrolling, fraction: 0.24, title: "激活隧道身份", detail: kind == .masque ? "正在登记 MASQUE 的 P-256 公钥" : "正在启用 WireGuard 设备身份"))
+        await progress(.init(stage: .enrolling, fraction: 0.18, title: "激活隧道身份", detail: kind == .masque ? "正在登记 MASQUE 的 P-256 公钥" : "正在启用 WireGuard 设备身份"))
         let payload: [String: Any] = kind == .masque
             ? ["key": account.publicKey, "key_type": "secp256r1", "tunnel_type": "masque", "name": "TrashVPN"]
             : ["warp_enabled": true]
         let response = try await request(url: base.appendingPathComponent(account.id), method: "PATCH",
             token: account.token, kind: kind, payload: payload)
         account = try Self.apply(response, to: account, requireIdentity: false)
-        await progress(.init(stage: .validating, fraction: 0.30, title: "校验注册结果", detail: "检查分配地址、对端公钥与设备身份"))
+        await progress(.init(stage: .validating, fraction: 0.22, title: "校验注册结果", detail: "检查分配地址、对端公钥与设备身份"))
         guard !account.peerPublicKey.isEmpty, !account.ipv4.isEmpty else {
             throw WARPError.message("Cloudflare 返回的节点身份不完整，注册未完成。")
         }

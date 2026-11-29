@@ -21,7 +21,7 @@ final class NodeMeasurementTests: XCTestCase {
         try NodeCacheStore(root: root).save(cached)
         let cacheFile = root.appendingPathComponent("wg.json")
         let encoded = try Data(contentsOf: cacheFile)
-        let values = [cached.results[0].endpoint.id: NodeMeasurement(latencyMS: -1, downloadMbps: 7.5)]
+        let values = [cached.results[0].endpoint.id: NodeMeasurement(latencyMS: -1)]
         try store.save(values, for: cached)
         XCTAssertEqual(store.load(for: cached), values)
         XCTAssertEqual(try Data(contentsOf: cacheFile), encoded)
@@ -46,21 +46,54 @@ final class NodeMeasurementTests: XCTestCase {
         XCTAssertEqual(CachedNodeChoice.resolve(cached, stored: "auto", measurements: values)?.endpoint, nodes[1])
         XCTAssertEqual(CachedNodeChoice.resolve(cached, stored: nodes[0].id, measurements: values)?.endpoint, nodes[0])
     }
-    func testPlanChangesWithRegistrationAndDownloadSettingAndReadyHasNoCounter() {
-        let full = PreparationProgress.plan(existing: nil, download: true)
-        let noDownload = PreparationProgress.plan(existing: nil, download: false)
-        XCTAssertEqual(full.count - noDownload.count, 1)
-        XCTAssertFalse(noDownload.contains(.downloading))
-        let registered = PreparationProgress.plan(existing: account(), download: false)
+    func testCacheRankingStillLeadsWhenFreshDelayIsHigher() throws {
+        let identity = account(), now = Date()
+        let nodes = Array(WARPEndpoint.fixtures.prefix(2))
+        let rows = [
+            ProbeResult(endpoint: nodes[0], samples: [180, 181, 182, 183], testedAt: now, qualityVersion: 4),
+            ProbeResult(endpoint: nodes[1], samples: [20, -1, 21, 22], testedAt: now, qualityVersion: 4)
+        ]
+        let cached = try NodeCache(account: identity, results: rows.reversed(), now: now, settings: UserSettings())
+        let values = [nodes[0].id: NodeMeasurement(latencyMS: 300), nodes[1].id: NodeMeasurement(latencyMS: 20)]
+        XCTAssertEqual(cached.results.map(\.endpoint), nodes)
+        XCTAssertEqual(CachedNodeChoice.rankedEndpoints(in: cached, measurements: values), nodes)
+        XCTAssertEqual(CachedNodeChoice.resolve(cached, stored: "auto", measurements: values)?.endpoint, nodes[0])
+    }
+
+    func testWidgetNeedsVerifiedSessionMatchingTheRunningTunnel() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        XCTAssertFalse(VPNWidgetState.isConnected(in: root))
+
+        let runtime = ActiveTunnelState(sessionID: UUID(), startedAt: Date(), endpoint: WARPEndpoint.fixtures[0],
+                                        settings: UserSettings().forProtocol(.wg), automatic: true)
+        let store = ActiveTunnelStore(root: root)
+        try store.save(runtime)
+        XCTAssertFalse(VPNWidgetState.isConnected(in: root))
+
+        let verified = root.appendingPathComponent("widget-verified-session")
+        try Data(UUID().uuidString.utf8).write(to: verified)
+        XCTAssertFalse(VPNWidgetState.isConnected(in: root))
+
+        try Data(runtime.sessionID.uuidString.utf8).write(to: verified)
+        XCTAssertTrue(VPNWidgetState.isConnected(in: root))
+        try store.remove(sessionID: runtime.sessionID)
+        XCTAssertFalse(VPNWidgetState.isConnected(in: root))
+    }
+
+    func testPlanChangesWithRegistrationAndReadyHasNoCounter() {
+        let full = PreparationProgress.plan(existing: nil)
+        let registered = PreparationProgress.plan(existing: account())
         XCTAssertFalse(registered.contains(.credentials)); XCTAssertFalse(registered.contains(.registering))
-        XCTAssertLessThan(registered.count, noDownload.count)
+        XCTAssertLessThan(registered.count, full.count)
         var value = PreparationProgress(stage: .retesting, fraction: 0.6, title: "稳定性检查", detail: "", substep: 1, substepTotal: 4, substepLabel: "测速节点")
         value.steps = registered
-        XCTAssertEqual(value.displayTitle, "6/9 稳定性检查 · 1/4 测速节点")
+        XCTAssertEqual(value.displayTitle, "5/8 稳定性检查 · 1/4 测速节点")
         let ready = PreparationProgress(stage: .ready, fraction: 1, title: "连接已就绪", detail: "")
         XCTAssertEqual(ready.displayTitle, "连接已就绪")
         var pending = account(); pending.state = .created
-        XCTAssertFalse(PreparationProgress.plan(existing: pending, download: true).contains(.registering))
+        XCTAssertFalse(PreparationProgress.plan(existing: pending).contains(.registering))
     }
     func testPlanSurvivesCheckpointPublishingAndReopen() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -68,7 +101,7 @@ final class NodeMeasurementTests: XCTestCase {
         let store = OptimizationCheckpointStore(root: root)
         let identity = account(), settings = UserSettings()
         var state = OptimizationCheckpoint(account: identity, settings: settings, candidates: [WARPEndpoint.fixtures[0]])
-        state.progress.steps = PreparationProgress.plan(existing: nil, download: false)
+        state.progress.steps = PreparationProgress.plan(existing: nil)
         let journal = OptimizationJournal(state, store: store)
         await journal.publish(.progress(.init(stage: .retesting, fraction: 0.7, title: "稳定性检查", detail: "")), to: { _ in })
         let restored = try XCTUnwrap(store.load(.wg, family: .ipv4))

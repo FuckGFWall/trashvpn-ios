@@ -10,7 +10,7 @@ settings:
     DEVELOPMENT_TEAM: 4LQT8WXV3K
     CODE_SIGN_STYLE: Automatic
     MARKETING_VERSION: 1.0.1
-    CURRENT_PROJECT_VERSION: 10027
+    CURRENT_PROJECT_VERSION: 10028
     SWIFT_VERSION: '5.0'
     TARGETED_DEVICE_FAMILY: '1,2'
     ENABLE_USER_SCRIPT_SANDBOXING: false
@@ -26,9 +26,11 @@ targets:
     platform: iOS
     sources:
       - path: App
-        excludes: ['*.entitlements', Licenses]
+        excludes: ['*.entitlements', Licenses, TermsOfUse.md]
       - path: App/Licenses
         type: folder
+        buildPhase: resources
+      - path: App/TermsOfUse.md
         buildPhase: resources
       - path: Localizations
         buildPhase: resources
@@ -41,6 +43,9 @@ targets:
         CFBundleLocalizations: [zh-Hans, en, zh-Hant, fa]
         WARPKeychainGroup: $(AppIdentifierPrefix)com.leo.TrashVPN.shared
         WARPLegacyKeychainGroup: $(AppIdentifierPrefix)com.leo.TrashVPN
+        CFBundleURLTypes:
+          - CFBundleURLName: com.leo.TrashVPN
+            CFBundleURLSchemes: [trashvpn]
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
@@ -64,6 +69,34 @@ targets:
         embed: true
       - target: PacketTunnel
         embed: true
+      - target: TrashVPNWidget
+        embed: true
+  TrashVPNWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Widget
+        excludes: ['*.entitlements']
+      - path: App/ConnectionPowerButton.swift
+      - path: Shared/LocalizedText.swift
+      - path: Shared/VPNWidgetState.swift
+      - path: Localizations
+        buildPhase: resources
+    info:
+      path: Widget/Info.plist
+      properties:
+        CFBundleDisplayName: TrashVPN
+        CFBundleLocalizations: [zh-Hans, en, zh-Hant, fa]
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      groups: [iOSPlatforms]
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.leo.TrashVPN.Widget
+        APPLICATION_EXTENSION_API_ONLY: true
+        CODE_SIGN_ENTITLEMENTS: Widget/Widget.entitlements
   Clash:
     type: framework
     platform: iOS

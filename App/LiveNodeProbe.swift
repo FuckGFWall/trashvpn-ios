@@ -1,45 +1,43 @@
 import Foundation
 
-/// Uses the system VPN after the provider acknowledges the selected cached endpoint.
-/// Every node gets a fresh session so pooled connections cannot belong to an earlier node.
+/// Measures a fresh HTTPS request through the system VPN.
 enum LiveNodeProbe {
-    static func measure(_ kind: NodeMeasurementKind, settings: UserSettings) async throws -> Double {
+    struct Trace: Sendable {
+        let milliseconds: Int
+        let location: ConnectionLocation?
+    }
+
+    static func verify(settings: UserSettings) async throws -> Trace {
+        let primary = settings.doNotSetDNS ? "1.1.1.1" : "www.cloudflare.com"
+        do { return try await trace(host: primary, timeout: max(6, min(10, settings.probeTimeout))) }
+        catch {
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: 400_000_000)
+            return try await trace(host: "1.1.1.1", timeout: max(6, min(10, settings.probeTimeout)))
+        }
+    }
+
+    static func trace(host: String, timeout: Int) async throws -> Trace {
         let options = URLSessionConfiguration.ephemeral
         options.connectionProxyDictionary = [:]
         options.urlCredentialStorage = nil
-        options.timeoutIntervalForResource = 40
+        options.timeoutIntervalForResource = TimeInterval(timeout)
         let session = URLSession(configuration: options)
         defer { session.invalidateAndCancel() }
-        let traceURL = settings.doNotSetDNS ? "https://1.1.1.1/cdn-cgi/trace" : "https://www.cloudflare.com/cdn-cgi/trace"
-        let (trace, response) = try await session.data(for: request(traceURL, timeout: max(8, settings.probeTimeout)))
-        guard (response as? HTTPURLResponse)?.statusCode == 200, confirmsWARP(trace) else {
+        var request = URLRequest(url: URL(string: "https://\(host)/cdn-cgi/trace?trashvpn=\(UUID().uuidString)")!)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.timeoutInterval = TimeInterval(timeout)
+        let started = ProcessInfo.processInfo.systemUptime
+        let (data, response) = try await session.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, confirmsWARP(data) else {
             throw WARPError.message("所选节点未通过 WARP 连通验证。")
         }
-        try Task.checkCancellation()
-        if kind == .latency {
-            let start = ProcessInfo.processInfo.systemUptime
-            let (_, response) = try await session.data(for: request(WARPConfiguration.testURL, timeout: settings.probeTimeout))
-            guard (response as? HTTPURLResponse)?.statusCode == 204 else { throw WARPError.message("节点连通测试失败。") }
-            return max(1, (ProcessInfo.processInfo.systemUptime - start) * 1000)
-        }
-        let (warmup, warmupResponse) = try await session.data(for: request("https://speed.cloudflare.com/__down?bytes=\(settings.downloadWarmupBytes)", timeout: max(10, settings.probeTimeout)))
-        guard (warmupResponse as? HTTPURLResponse)?.statusCode == 200, warmup.count == settings.downloadWarmupBytes else {
-            throw WARPError.message("下载预热失败。")
-        }
-        try Task.checkCancellation()
-        let start = ProcessInfo.processInfo.systemUptime
-        let (data, response2) = try await session.data(for: request("https://speed.cloudflare.com/__down?bytes=\(settings.measuredDownloadBytes)", timeout: max(15, settings.probeTimeout)))
-        guard (response2 as? HTTPURLResponse)?.statusCode == 200, data.count == settings.measuredDownloadBytes else { throw WARPError.message("下载测速未完成。") }
-        return Double(data.count) * 8 / max(0.001, ProcessInfo.processInfo.systemUptime - start) / 1_000_000
+        return Trace(milliseconds: max(1, Int((ProcessInfo.processInfo.systemUptime - started) * 1000)),
+                     location: ConnectionLocation(trace: data))
     }
+
     static func confirmsWARP(_ data: Data) -> Bool {
-        String(decoding: data, as: UTF8.self).split(separator: "\n").contains { $0 == "warp=on" || $0 == "warp=plus" }
-    }
-    private static func request(_ url: String, timeout: Int) -> URLRequest {
-        var value = URLRequest(url: URL(string: url + (url.contains("?") ? "&" : "?") + "trashvpn=" + UUID().uuidString)!)
-        value.timeoutInterval = TimeInterval(timeout)
-        value.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        value.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        return value
+        let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).filter { $0.hasPrefix("warp=") }
+        return lines == ["warp=on"] || lines == ["warp=plus"]
     }
 }

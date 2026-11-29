@@ -3,22 +3,32 @@ import SwiftUI
 
 struct ConnectionPowerButton: View {
     let status: NEVPNStatus
+    private let scale: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var level: CGFloat = -0.12
-    @State private var ringWarmth = 0.0
+    @State private var level: CGFloat
+    @State private var ringWarmth: Double
     @State private var waves = WaveParameters.random()
     @State private var moving = false
+    @State private var animatingConnection = false
     @State private var settleTask: Task<Void, Never>?
-    private let orange = Color(red: 1, green: 0.38, blue: 0.08)
-    private var connected: Bool { status == .connected || status == .reasserting }
+    static let orange = Color(red: 1, green: 0.38, blue: 0.08)
+    private var orange: Color { Self.orange }
+
+    init(status: NEVPNStatus, diameter: CGFloat = 116) {
+        self.status = status
+        scale = diameter / 140
+        let fill = Self.restingFill(for: status)
+        _level = State(initialValue: fill.level)
+        _ringWarmth = State(initialValue: fill.warmth)
+    }
 
     var body: some View {
         ZStack {
             ZStack {
-                Circle().stroke(Color.secondary.opacity(0.07), lineWidth: 18).opacity(1 - ringWarmth)
-                Circle().stroke(orange.opacity(0.1), lineWidth: 18).opacity(ringWarmth)
-            }.frame(width: 164, height: 164)
+                Circle().stroke(Color.secondary.opacity(0.07), lineWidth: 18 * scale).opacity(1 - ringWarmth)
+                Circle().stroke(orange.opacity(0.1), lineWidth: 18 * scale).opacity(ringWarmth)
+            }.frame(width: 164 * scale, height: 164 * scale)
             ZStack {
                 Circle().fill(Color(.systemGray3))
                 TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !moving || reduceMotion || scenePhase != .active)) { timeline in
@@ -32,25 +42,55 @@ struct ConnectionPowerButton: View {
                             .fill(LinearGradient(colors: [Color(red: 1, green: 0.58, blue: 0.18), orange], startPoint: .topLeading, endPoint: .bottomTrailing))
                     }
                 }.clipShape(Circle())
-                Image(systemName: "power").font(.system(size: 55, weight: .light)).foregroundStyle(.white)
-            }.frame(width: 140, height: 140)
-                .shadow(color: orange.opacity(0.23 * ringWarmth), radius: 18, y: 9)
-                .shadow(color: Color.black.opacity(0.07 * (1 - ringWarmth)), radius: 18, y: 9)
-        }.frame(width: 182, height: 182).padding(.vertical, 4)
-            .onAppear { update(status, initial: true) }
-            .onChange(of: status) { status in update(status) }
+                Image(systemName: "power").font(.system(size: 55 * scale, weight: .light)).foregroundStyle(.white)
+            }.frame(width: 140 * scale, height: 140 * scale)
+                .shadow(color: orange.opacity(0.23 * ringWarmth), radius: 18 * scale, y: 9 * scale)
+                .shadow(color: Color.black.opacity(0.07 * (1 - ringWarmth)), radius: 18 * scale, y: 9 * scale)
+        }.frame(width: 182 * scale, height: 182 * scale).padding(.vertical, 4 * scale)
+            .onAppear { update(status, animated: false) }
+            .onChange(of: status) { newStatus in
+                // A restored tunnel is already full. Only a connection started on screen finishes with a rising wave.
+                let animated = scenePhase == .active && (!Self.isFilled(newStatus) || animatingConnection)
+                update(newStatus, animated: animated)
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .background || (phase == .active && Self.isFilled(status)) {
+                    update(status, animated: false)
+                }
+            }
             .onDisappear { settleTask?.cancel() }
     }
 
-    private func update(_ status: NEVPNStatus, initial: Bool = false) {
-        let connected = status == .connected || status == .reasserting
+    private static func isFilled(_ status: NEVPNStatus) -> Bool {
+        status == .connected || status == .reasserting
+    }
+
+    private static func restingFill(for status: NEVPNStatus) -> (level: CGFloat, warmth: Double) {
+        if isFilled(status) { return (1.12, 1) }
+        if status == .connecting { return (0.12, 0.18) }
+        return (-0.12, 0)
+    }
+
+    private func update(_ status: NEVPNStatus, animated: Bool) {
+        let fill = Self.restingFill(for: status)
         settleTask?.cancel()
+        animatingConnection = animated && status == .connecting
+        guard animated else {
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                level = fill.level
+                ringWarmth = fill.warmth
+                moving = false
+            }
+            return
+        }
         if status == .connecting {
             waves = .random(); moving = true
             // Reveal the first wave promptly even when tunnel setup takes less than a second,
             // then rise slowly until the system confirms success or failure.
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.35)) { level = 0.12 }
-            withAnimation(.easeOut(duration: 0.35)) { ringWarmth = 0.18 }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.35)) { level = fill.level }
+            withAnimation(.easeOut(duration: 0.35)) { ringWarmth = fill.warmth }
             settleTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 guard !Task.isCancelled else { return }
@@ -58,10 +98,10 @@ struct ConnectionPowerButton: View {
                 withAnimation(.easeInOut(duration: 8)) { ringWarmth = 0.82 }
             }
         } else {
-            moving = !initial
-            withAnimation(initial || reduceMotion ? nil : .easeInOut(duration: 0.75)) { level = connected ? 1.12 : -0.12 }
+            moving = true
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.75)) { level = fill.level }
             // Fade both the pale ring and glow, starting as soon as connecting/disconnecting begins.
-            withAnimation(initial ? nil : .easeInOut(duration: 0.75)) { ringWarmth = connected ? 1 : 0 }
+            withAnimation(.easeInOut(duration: 0.75)) { ringWarmth = fill.warmth }
             settleTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 800_000_000)
                 guard !Task.isCancelled else { return }

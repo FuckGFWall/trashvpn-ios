@@ -17,7 +17,7 @@ final class SettingsTests: XCTestCase {
         return value
     }
     private func cache(settings: UserSettings) throws -> NodeCache {
-        let result = ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: Array(repeating: 100, count: settings.strength.rounds), testedAt: now, downloadMbps: Array(repeating: 20, count: settings.strength.downloadRounds), googleSuccesses: settings.strength.rounds / 2, qualityVersion: 2)
+        let result = ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: Array(repeating: 100, count: settings.strength.minimumRounds), testedAt: now, qualityVersion: 4)
         return try NodeCache(account: account(), results: [result], now: now, settings: settings)
     }
     private func config(_ settings: UserSettings, kind: WARPProtocol = .wg) throws -> [String: Any] {
@@ -112,20 +112,20 @@ final class SettingsTests: XCTestCase {
     }
 
     func testStrengthControlsCandidateBudgetAndCompleteSampleCount() throws {
-        XCTAssertEqual(UserSettings.Strength.allCases.map(\.candidates), [64, 160, 320])
-        XCTAssertEqual(UserSettings.Strength.allCases.map(\.finalists), [6, 10, 16])
-        XCTAssertEqual(UserSettings.Strength.allCases.map(\.rounds), [5, 8, 12])
+        XCTAssertEqual(UserSettings.Strength.allCases.map(\.candidates), [48, 112, 224])
+        XCTAssertEqual(UserSettings.Strength.allCases.map(\.workers), [6, 8, 10])
+        XCTAssertEqual(UserSettings.Strength.allCases.map(\.minimumRounds), [3, 4, 5])
         for strength in UserSettings.Strength.allCases {
             var value = UserSettings(); value.strength = strength
             let saved = try cache(settings: value)
-            XCTAssertEqual(saved.results[0].samples.count, strength.rounds)
+            XCTAssertEqual(saved.results[0].samples.count, strength.minimumRounds)
             XCTAssertTrue(saved.isValid(for: account(), now: now, settings: value))
-            let candidates = EndpointCatalog.candidates(account: account(), previous: nil, limit: strength.candidates)
-            let ipv6Candidates = EndpointCatalog.candidates(account: account(), previous: nil, family: .ipv6, limit: strength.candidates)
+            let candidates = EndpointCatalog.candidates(account: account(), limit: strength.candidates)
+            let ipv6Candidates = EndpointCatalog.candidates(account: account(), family: .ipv6, limit: strength.candidates)
             XCTAssertEqual(ipv6Candidates.count, strength.candidates)
             XCTAssertLessThanOrEqual(candidates.count, strength.candidates)
         }
-        XCTAssertGreaterThan(EndpointCatalog.candidates(account: account(), previous: nil, limit: 96).count, 48)
+        XCTAssertGreaterThan(EndpointCatalog.candidates(account: account(), limit: 96).count, 48)
     }
 
     func testDNSLeakProtectionRoutesUpstreamAndBootstrapThroughSelectedProxy() throws {
@@ -169,19 +169,6 @@ final class SettingsTests: XCTestCase {
         let result = try config(value)
         XCTAssertEqual((result["tun"] as? [String: Any])?["dns-hijack"] as? [String], [])
         XCTAssertFalse(String(describing: result).contains("ignored#DIRECT"))
-    }
-
-    func testTimeoutIsPassedToRealControllerAndNoProxyPortsOpen() throws {
-        let controller = try ProbeController.allocate()
-        let node = WARPEndpoint.fixtures[0]
-        let components = try XCTUnwrap(URLComponents(url: controller.url(endpoint: node, timeout: 7), resolvingAgainstBaseURL: false))
-        XCTAssertEqual(components.queryItems?.first { $0.name == "timeout" }?.value, "7000")
-        let text = try WARPConfiguration.render(endpoints: [node], selected: node, account: account(), tunnel: false, controller: controller)
-        let result = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
-        XCTAssertEqual(result["external-controller"] as? String, controller.address)
-        XCTAssertEqual(result["secret"] as? String, controller.secret)
-        for key in ["port", "socks-port", "mixed-port"] { XCTAssertEqual(result[key] as? Int, 0) }
-        XCTAssertEqual((result["tun"] as? [String: Any])?["enable"] as? Bool, false)
     }
 
     func testAutomaticSelectionChoosesLowestPositiveLatency() {
@@ -247,16 +234,16 @@ final class SettingsTests: XCTestCase {
 
     func testLocalizedProgressPreservesArgumentsAcrossLanguageChangesAndPersistence() throws {
         let value = PreparationProgress(stage: .candidates, fraction: 0.4, title: "生成候选端点",
-            detail: "已汇总 \(12) 个 \("IPv6") 端点，准备逐个检查")
+            detail: "已汇总 \(12) 个 \("IPv6") 端点，准备分批检查")
         XCTAssertTrue(value.localizedDisplayTitle(in: .english).contains("Generating candidates"))
         XCTAssertTrue(value.detail.localized(in: .english).contains("12 IPv6 endpoints"))
         XCTAssertTrue(value.detail.localized(in: .traditionalChinese).contains("已匯總"))
         XCTAssertTrue(value.detail.localized(in: .persian).contains("IPv6"))
         let restored = try JSONDecoder().decode(PreparationProgress.self, from: JSONEncoder().encode(value))
         XCTAssertEqual(restored, value)
-        let legacy = Data(#"{"stage":"downloading","fraction":0.7,"title":"下载测速","detail":"节点缓存有效"}"#.utf8)
+        let legacy = Data(#"{"stage":"retesting","fraction":0.7,"title":"验证 WARP 出口","detail":"节点缓存有效"}"#.utf8)
         let migrated = try JSONDecoder().decode(PreparationProgress.self, from: legacy)
-        XCTAssertTrue(migrated.localizedDisplayTitle(in: .english).contains("Download speed test"))
+        XCTAssertTrue(migrated.localizedDisplayTitle(in: .english).contains("Verifying WARP egress"))
     }
 
     func testConnectionLocationUsesASCIIColonsInEveryLanguage() throws {

@@ -55,23 +55,38 @@ struct ProbeResult: Codable, Equatable, Sendable {
         return profile.downloadEnabled ? speeds.count == 1 && speeds.allSatisfy { $0.isFinite && $0 >= profile.minimumMbps } : speeds.isEmpty
     }
     func qualifies(settings: UserSettings) -> Bool {
-        if qualityVersion == 3 { return qualifies(settings.qualityProfile) }
-        return settings.downloadTestEnabled && settings.minimumDownloadMbps == Self.minimumMbps && qualifies(settings.strength)
+        qualityVersion == 4 && samples.count == settings.strength.minimumRounds && passedTraceVerification
     }
-    /// Only add samples while a stable consecutive window can still fit in this node's budget.
-    func needsMoreLatency(_ profile: ProbeQualityProfile) -> Bool {
-        guard !passesStability(profile), samples.count < profile.strength.maximumRounds else { return false }
-        let trailingSuccesses = samples.reversed().prefix { $0 > 0 }.count
-        return trailingSuccesses + profile.strength.maximumRounds - samples.count >= profile.strength.minimumRounds
+    var passedTraceVerification: Bool {
+        (3...5).contains(samples.count) && samples.allSatisfy { $0 == -1 || (1...120_000).contains($0) }
+            && successes.count >= 2 && (samples.last ?? -1) > 0
     }
-    var measurementFinished: Bool {
-        guard qualityVersion == 3, let qualityProfile else { return false }
-        if !passesStability(qualityProfile) { return !needsMoreLatency(qualityProfile) }
-        return !qualityProfile.downloadEnabled || downloadMbps?.count == 1
+    private var jitterBand: Int {
+        let values = successes.sorted().map(Double.init)
+        func median(_ v: [Double]) -> Double { (v[(v.count - 1) / 2] + v[v.count / 2]) / 2 }
+        guard values.count >= 2 else { return .max }
+        let center = median(values)
+        return Int(median(values.map { abs($0 - center) }.sorted()) / 25)
+    }
+    private var p90: Int32 {
+        let values = successes.sorted()
+        return values.isEmpty ? .max : values[(9 * values.count + 9) / 10 - 1]
+    }
+    private var mean: Int32 {
+        let ok = successes
+        return ok.isEmpty ? .max : Int32((Double(ok.reduce(Int64(0)) { $0 + Int64($1) }) / Double(ok.count)).rounded())
     }
     private var qualityWindowStart: Int { qualityVersion == 3 ? max(0, samples.count - (qualityProfile?.strength.minimumRounds ?? samples.count)) : 0 }
     var successes: [Int32] { samples.filter { $0 > 0 } }
-    var median: Int32? { let values = samples.dropFirst(qualityWindowStart).filter { $0 > 0 }.sorted(); return values.isEmpty ? nil : values[values.count / 2] }
+    var median: Int32? {
+        let values = samples.dropFirst(qualityWindowStart).filter { $0 > 0 }.sorted()
+        guard !values.isEmpty else { return nil }
+        if qualityVersion == 4 {
+            let middle = Int64(values[(values.count - 1) / 2]) + Int64(values[values.count / 2])
+            return Int32((middle + 1) / 2)
+        }
+        return values[values.count / 2]
+    }
     var localizedLabel: LocalizedText {
         let latency: LocalizedText = median.map { "\($0) ms · \(successes.count)/\(samples.count)" } ?? "无法连通"
         if qualityProfile?.downloadEnabled == false { return "\(latency) · 未测下载" }
@@ -80,6 +95,15 @@ struct ProbeResult: Codable, Equatable, Sendable {
     }
     var label: String { localizedLabel.source }
     static func isBetter(_ lhs: ProbeResult, _ rhs: ProbeResult) -> Bool {
+        if lhs.qualityVersion == 4 && rhs.qualityVersion == 4 {
+            let left = (lhs.successes.count + 1) * (rhs.samples.count + 2)
+            let right = (rhs.successes.count + 1) * (lhs.samples.count + 2)
+            if left != right { return left > right }
+            if lhs.jitterBand != rhs.jitterBand { return lhs.jitterBand < rhs.jitterBand }
+            if lhs.p90 != rhs.p90 { return lhs.p90 < rhs.p90 }
+            if lhs.mean != rhs.mean { return lhs.mean < rhs.mean }
+            return lhs.endpoint.id < rhs.endpoint.id
+        }
         if lhs.qualityVersion == 3, rhs.qualityVersion == 3,
            let left = lhs.qualityProfile, let right = rhs.qualityProfile,
            lhs.qualifies(left), rhs.qualifies(right) {

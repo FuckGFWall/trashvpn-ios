@@ -1,192 +1,160 @@
-import Clash
 import Foundation
 import XCTest
 @testable import TrashVPN
 
 final class AdaptiveSelectionTests: XCTestCase {
-    private let now = Date(timeIntervalSince1970: 1_790_000_000)
-    private var settings: UserSettings { var value = UserSettings(); value.strength = .low; return value }
-    private func identity() -> WARPAccount {
+    func testProtocolPoolsAndTierBudgets() {
+        for tier in UserSettings.Strength.allCases {
+            for kind in WARPProtocol.allCases {
+                for family in IPAddressFamily.allCases {
+                    let plan = EndpointCatalog.candidates(account: .make(kind: kind), family: family, strength: tier)
+                    XCTAssertEqual(plan.count, tier.candidates)
+                    XCTAssertEqual(Set(plan.map(\.id)).count, plan.count)
+                    XCTAssertTrue(plan.allSatisfy { EndpointCatalog.allowed($0, kind: kind, family: family) })
+                    if kind == .masque && family == .ipv4 {
+                        XCTAssertEqual(plan.first?.address, "162.159.199.2:8443")
+                        XCTAssertTrue(plan.contains { $0.host.hasPrefix("162.159.198.") })
+                        XCTAssertTrue(Set(EndpointCatalog.masquePorts).isSubset(of: Set(plan.map(\.port))))
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(UserSettings.Strength.allCases.map(\.budgetSeconds), [30, 65, 130])
+        XCTAssertEqual(UserSettings.Strength.allCases.map(\.desiredResults), [2, 4, 8])
+    }
+    func testCandidateHistoryUsesSevenDayAgeAcrossStrengths() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = NodeCacheStore(root: root)
         var account = WARPAccount.make(kind: .wg)
-        account.id = "adaptive-test"; account.token = "mock"; account.ipv4 = "172.16.0.2"
-        account.peerPublicKey = WARPConfiguration.peerKey; account.state = .registered
-        return account
-    }
-    private func result(_ settings: UserSettings, samples: [Int32]? = nil, speeds: [Double]? = nil, node: Int = 0) -> ProbeResult {
-        let samples = samples ?? Array(repeating: 100, count: settings.strength.minimumRounds)
-        return ProbeResult(endpoint: WARPEndpoint.fixtures(for: .wg)[node], samples: samples, testedAt: now,
-            downloadMbps: speeds ?? (settings.downloadTestEnabled ? [12] : []),
-            googleSuccesses: samples.enumerated().filter { $0.offset % 2 == 1 && $0.element > 0 }.count,
-            qualityVersion: 3, qualityProfile: settings.qualityProfile)
-    }
-    func testOldSettingsMigrateWithDownloadEnabledAndThreeMbpsWithoutLosingPreferences() throws {
-        var old = settings; old.mtu = 1400; old.cacheNeverExpires = true; old.customDNS = "8.8.8.8"; old.theme = .dark
-        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(old)) as? [String: Any])
-        object.removeValue(forKey: "minimumDownloadMbps"); object.removeValue(forKey: "downloadTestEnabled")
-        let migrated = try JSONDecoder().decode(UserSettings.self, from: JSONSerialization.data(withJSONObject: object))
-        XCTAssertEqual(migrated, old)
-        XCTAssertTrue(migrated.downloadTestEnabled)
-        XCTAssertEqual(migrated.minimumDownloadMbps, 3)
-    }
-    func testSpeedSettingsValidatePersistAndInvalidateOnlyRelevantMeasurements() throws {
-        for bad in [0, -1, 0.09, 1000.1, .infinity, .nan] {
-            var value = settings; value.minimumDownloadMbps = bad; XCTAssertThrowsError(try value.validated())
+        account.state = .registered; account.id = "history"; account.token = "test"
+        account.ipv4 = "172.16.0.2"; account.peerPublicKey = WARPConfiguration.peerKey
+        let now = Date(timeIntervalSince1970: 1_790_000_000)
+        let day = UserSettings.secondsPerDay
+        let medium = WARPEndpoint(host: "8.35.211.100", port: 864)
+        let high = WARPEndpoint(host: "8.35.211.101", port: 864)
+        let expired = WARPEndpoint(host: "8.35.211.102", port: 864)
+        let future = WARPEndpoint(host: "8.35.211.103", port: 864)
+        func cache(strength: UserSettings.Strength, endpoints: [(WARPEndpoint, Date)], permanent: Bool) throws -> NodeCache {
+            var settings = UserSettings(); settings.tunnelProtocol = .wg
+            settings.strength = strength; settings.cacheDays = 1; settings.cacheNeverExpires = permanent
+            let values = endpoints.map { endpoint, time in
+                ProbeResult(endpoint: endpoint, samples: Array(repeating: 100, count: strength.minimumRounds),
+                            testedAt: time, qualityVersion: 4)
+            }
+            return try NodeCache(account: account, results: values, now: endpoints[0].1, settings: settings)
         }
-        var value = settings; value.minimumDownloadMbps = 7.5; value.downloadTestEnabled = false
-        XCTAssertEqual(try JSONDecoder().decode(UserSettings.self, from: JSONEncoder().encode(value)), value)
-        XCTAssertNotEqual(value.measurementFingerprint, settings.measurementFingerprint)
-        var changed = value; changed.minimumDownloadMbps = 20
-        XCTAssertEqual(changed.measurementFingerprint, value.measurementFingerprint)
-        changed.downloadTestEnabled = true; value.downloadTestEnabled = true
-        XCTAssertNotEqual(changed.measurementFingerprint, value.measurementFingerprint)
+        let original = try cache(strength: .medium, endpoints: [(medium, now.addingTimeInterval(-3 * day))], permanent: false)
+        try store.save(original)
+        let replacement = try cache(strength: .high, endpoints: [
+            (high, now.addingTimeInterval(-2 * day)), (expired, now.addingTimeInterval(-7 * day)), (future, now.addingTimeInterval(1))
+        ], permanent: true)
+        try store.save(replacement)
+        XCTAssertLessThan(original.expiresAt, now)
+        let hints = store.optimizationHints(for: account, family: .ipv4, strength: .medium, previous: replacement, now: now)
+        XCTAssertEqual(hints, [medium, high])
+        XCTAssertTrue(store.optimizationHints(for: account, family: .ipv6, strength: .medium, previous: replacement, now: now).isEmpty)
+        let first = EndpointCatalog.candidates(account: account, history: hints)
+        let second = EndpointCatalog.candidates(account: account, history: hints)
+        XCTAssertEqual(Array(first.prefix(2)), hints)
+        XCTAssertEqual(Array(second.prefix(2)), hints)
+        XCTAssertEqual(first.count, UserSettings.Strength.medium.candidates)
+        XCTAssertNotEqual(first, second)
     }
-    func testLowSpeedFloorUsesASmallerPayloadWithinRequestTimeout() {
-        for strength in UserSettings.Strength.allCases {
-            var value = settings; value.strength = strength
-            XCTAssertEqual(value.measuredDownloadBytes, strength.measuredDownloadBytes)
-            value.minimumDownloadMbps = 0.1
-            XCTAssertLessThanOrEqual(Double(value.measuredDownloadBytes) * 8 / 100_000, 8)
-            XCTAssertLessThanOrEqual(Double(value.downloadWarmupBytes) * 8 / 100_000, 2)
-            XCTAssertGreaterThanOrEqual(value.measuredDownloadBytes, 64 * 1024)
-        }
-    }
-    func testEveryStrengthStopsOnFirstStableWindowAndOneDownload() {
-        for strength in UserSettings.Strength.allCases {
-            var value = settings; value.strength = strength
-            let measured = result(value)
-            XCTAssertTrue(measured.qualifies(value.qualityProfile))
-            XCTAssertFalse(measured.needsMoreLatency(value.qualityProfile))
-            XCTAssertTrue(measured.measurementFinished)
-            XCTAssertLessThan(strength.minimumRounds, strength.rounds)
-            XCTAssertEqual(measured.downloadMbps?.count, 1)
-            let incomplete = result(value, samples: Array(repeating: 100, count: strength.minimumRounds - 1), speeds: [])
-            XCTAssertTrue(incomplete.needsMoreLatency(value.qualityProfile))
-            XCTAssertFalse(incomplete.qualifies(value.qualityProfile))
+
+    func testVerificationNeedsTwoSuccessesAndDelayedLastSuccess() async throws {
+        let ep = WARPEndpoint.fixtures[0]
+        for (values, passes) in [([20, -1, 25], true), ([20, 30, -1], false), ([-1, -1, 15], false)] {
+            var time = 0.0
+            var starts: [Double] = []
+            let result = try await EndpointProbe.verify(endpoint: ep, tier: .low, configured: 30, deadline: 30,
+                clock: { time }, pause: { time += $0 }) { round, timeout in
+                starts.append(time)
+                XCTAssertLessThanOrEqual(timeout, 7)
+                time += 0.02
+                return Int32(values[round - 1])
+            }
+            XCTAssertEqual(result != nil, passes)
+            if values[0] > 0 { XCTAssertGreaterThanOrEqual(starts[2], 2.02) }
+            else { XCTAssertEqual(starts.count, 2) }
         }
     }
-    func testOnlyAbnormalNodesNeedExtraSamplesAndUnrecoverableOnesStopEarly() {
-        let value = settings
-        let failed = result(value, samples: [100, -1, 100], speeds: [])
-        XCTAssertFalse(failed.passesStability(value.qualityProfile))
-        XCTAssertTrue(failed.needsMoreLatency(value.qualityProfile))
-        let recovered = result(value, samples: [100, -1, 100, 110, 100])
-        XCTAssertTrue(recovered.qualifies(value.qualityProfile))
-        XCTAssertFalse(recovered.needsMoreLatency(value.qualityProfile))
-        let unrecoverable = result(value, samples: [-1, -1, -1], speeds: [])
-        XCTAssertFalse(unrecoverable.needsMoreLatency(value.qualityProfile))
-        XCTAssertTrue(unrecoverable.measurementFinished)
-        let jittery = result(value, samples: [100, 120, 900, 120, 110], speeds: [])
-        XCTAssertFalse(jittery.passesStability(value.qualityProfile))
+    func testBudgetTruncationLeavesCandidatePending() async throws {
+        do {
+            _ = try await EndpointProbe.verify(endpoint: WARPEndpoint.fixtures[0], tier: .low, configured: 5, deadline: 1,
+                clock: { 0 }, pause: { _ in }) { _, _ in 20 }
+            XCTFail("Delayed confirmation cannot finish before the deadline")
+        } catch is EndpointProbe.BudgetReached {}
     }
-    func testCustomSpeedFloorIsAppliedOnceAndCannotPassUsingAnotherPolicy() {
-        var value = settings; value.minimumDownloadMbps = 8
-        XCTAssertFalse(result(value, speeds: [7.99]).qualifies(value.qualityProfile))
-        XCTAssertTrue(result(value, speeds: [8]).qualifies(value.qualityProfile))
-        XCTAssertTrue(result(value, speeds: [1]).measurementFinished)
-        XCTAssertFalse(result(value, speeds: [.infinity]).qualifies(value.qualityProfile))
-        XCTAssertFalse(result(value, speeds: [12, 13]).qualifies(value.qualityProfile))
-        XCTAssertFalse(result(value).qualifies(settings.qualityProfile))
-    }
-    func testExtraRetriesDoNotRankAboveFasterAlreadyQualifiedNodes() {
-        let quick = result(settings, samples: [80, 80, 80], node: 0)
-        let retried = result(settings, samples: [100, -1, 110, 120, 110], node: 1)
-        XCTAssertTrue(retried.qualifies(settings.qualityProfile))
-        XCTAssertTrue(ProbeResult.isBetter(quick, retried))
-        XCTAssertFalse(ProbeResult.isBetter(retried, quick))
-        XCTAssertEqual(ProbeResult.fastest([retried, quick]), quick.endpoint)
-    }
-    func testDisabledDownloadPassesOnlyWithStableLatencyAndNoDownloadSamples() {
-        var value = settings; value.downloadTestEnabled = false
-        XCTAssertTrue(result(value).qualifies(value.qualityProfile))
-        XCTAssertTrue(result(value).measurementFinished)
-        XCTAssertTrue(result(value).label.contains("未测下载"))
-        XCTAssertFalse(result(value, samples: [100, -1, 100]).qualifies(value.qualityProfile))
-        XCTAssertFalse(result(value, speeds: [12]).qualifies(value.qualityProfile))
-    }
-    func testNewCacheExportsAndPermanentCacheKeepsItsOriginalDownloadPolicy() throws {
-        var value = settings; value.downloadTestEnabled = false
-        let account = identity(), measured = result(value)
-        let cache = try NodeCache(account: account, results: [measured], now: now, settings: value)
-        XCTAssertEqual(cache.schema, 4)
-        let restored = try JSONDecoder().decode(NodeCache.self, from: JSONEncoder().encode(cache))
-        XCTAssertTrue(restored.canExport(for: account, family: .ipv4))
-        XCTAssertTrue(restored.isValid(for: account, now: now, settings: value))
-        var changed = value; changed.downloadTestEnabled = true
-        XCTAssertFalse(restored.isValid(for: account, now: now, settings: changed))
-        changed.cacheNeverExpires = true
-        XCTAssertTrue(restored.isValid(for: account, now: now.addingTimeInterval(100 * 86400), settings: changed))
-        XCTAssertEqual(restored.results, [measured])
-    }
-    func testLegacyV2PermanentCacheSurvivesAlgorithmUpgradeAndExports() throws {
-        let account = identity(), value = settings
-        let old = ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: [100, 110, 100, 110, 100], testedAt: now,
-            downloadMbps: [12, 11], googleSuccesses: 2, qualityVersion: 2)
-        let cache = try NodeCache(account: account, results: [old], now: now, settings: value)
-        var stricter = value; stricter.minimumDownloadMbps = 50
-        XCTAssertFalse(old.qualifies(settings: stricter))
-        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(cache)) as? [String: Any])
-        object["measurementFingerprint"] = "old-quality-v2-fingerprint"
-        let restored = try JSONDecoder().decode(NodeCache.self, from: JSONSerialization.data(withJSONObject: object))
-        var forever = value; forever.cacheNeverExpires = true; forever.minimumDownloadMbps = 50
-        XCTAssertTrue(restored.canExport(for: account, family: .ipv4))
-        XCTAssertTrue(restored.isValid(for: account, now: now.addingTimeInterval(365 * 86400), settings: forever))
-        XCTAssertFalse(restored.isValid(for: account, now: now, settings: value))
-    }
-    func testSingleDownloadAndFirstSuccessScreeningResumeWithoutInvalidatingCheckpoint() async throws {
-        let account = identity(), value = settings, measured = result(settings)
-        var state = OptimizationCheckpoint(account: account, settings: value, candidates: [measured.endpoint], now: now)
-        state.screening[measured.endpoint.id] = ProbeResult(endpoint: measured.endpoint, samples: [100], testedAt: now)
-        state.finalists = [measured.endpoint]; state.partial = measured
-        let restored = try JSONDecoder().decode(OptimizationCheckpoint.self, from: JSONEncoder().encode(state))
-        XCTAssertTrue(restored.isValid(account: account, settings: value, now: now))
-        XCTAssertTrue(try XCTUnwrap(restored.partial).measurementFinished)
-        // The real probe returns a terminal partial without issuing any HTTP request.
-        let output = try await NodeQualityProbe().run(endpoints: [measured.endpoint], account: account, settings: value,
-            partial: restored.partial, progress: { _ in })
-        XCTAssertEqual(output, [measured])
-        var changed = value; changed.minimumDownloadMbps = 15
-        XCTAssertFalse(restored.isValid(account: account, settings: changed, now: now))
-    }
-    func testEnoughQualifiedNodesAvoidsTestingRemainingCandidates() async throws {
-        let value = settings, good = [result(settings, node: 0), result(settings, node: 1)]
-        let output = try await NodeQualityProbe().run(endpoints: WARPEndpoint.fixtures(for: .wg), account: identity(), settings: value,
-            completed: good, progress: { _ in XCTFail("No further requests or progress should be emitted") })
-        XCTAssertEqual(output, good)
-    }
-    func testScreeningResumeKeepsPriorAttemptsWhenFirstPassBudgetIsSmaller() async throws {
-        let node = WARPEndpoint.fixtures[0]
-        let saved = ProbeResult(endpoint: node, samples: [-1, 100], testedAt: now)
-        var state = OptimizationCheckpoint(account: identity(), settings: settings, candidates: [node])
-        state.screening[node.id] = saved
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let journal = OptimizationJournal(state, store: OptimizationCheckpointStore(root: directory))
-        let output = try await EndpointProbe.screen(journal: journal, settings: settings, progress: { _ in }) { _, _ in
-            XCTFail("Committed attempts must not be repeated")
-            return -1
+    func testOnlyMASQUERetriesTransientCoarseFailures() async throws {
+        for kind in WARPProtocol.allCases {
+            var calls = 0
+            let result = try await EndpointProbe.handshake(index: 0, kind: kind, configured: 15,
+                deadline: ProcessInfo.processInfo.systemUptime + 30) { timeout in
+                calls += 1
+                XCTAssertEqual(timeout, kind == .masque ? 5 : 15)
+                if calls == 1 { throw NodeQualityProbe.Failure.transport }
+                return 10
+            }
+            XCTAssertEqual(calls, kind == .masque ? 2 : 1)
+            XCTAssertEqual(result?.retried, kind == .masque ? true : nil)
         }
-        XCTAssertEqual(output.map(\.samples), [[-1, 100]])
     }
-    func testScreeningDoesNotRequestTheCoresExtraURLTestRound() throws {
-        try CoreRuntime.setup(isExtension: false)
-        let node = WARPEndpoint.fixtures[0]
-        let content = try WARPConfiguration.render(endpoints: [node], selected: node, account: identity(), tunnel: false,
-            settings: settings, controller: ProbeController.allocate())
-        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any])
-        XCTAssertEqual(object["unified-delay"] as? Bool, false)
-        XCTAssertEqual((object["tun"] as? [String: Any])?["enable"] as? Bool, false)
-        var error: NSError?
-        XCTAssertTrue(ClashCheckConfig(content, &error), error?.localizedDescription ?? "")
+    func testRankingPrefersReliabilityThenJitterBandThenTailLatency() {
+        func result(_ ms: [Int32]) -> ProbeResult {
+            ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: ms, testedAt: Date(), qualityVersion: 4)
+        }
+        XCTAssertTrue(ProbeResult.isBetter(result([200, 201, 202]), result([10, -1, 12])))
+        XCTAssertTrue(ProbeResult.isBetter(result([200, 201, 202]), result([10, 50, 99])))
+        XCTAssertTrue(ProbeResult.isBetter(result([30, 49, 50]), result([20, 21, 65])))
     }
-    func testProgressShowsOverallAndNodeCountersAndRegistrationAtOneThird() throws {
-        let progress = PreparationProgress(stage: .downloading, fraction: 0.8, title: "下载测速", detail: "测量中",
-            substep: 1, substepTotal: 8, substepLabel: "测速节点")
-        XCTAssertEqual(progress.displayTitle, "11/14 下载测速 · 1/8 测速节点")
-        XCTAssertEqual(try JSONDecoder().decode(PreparationProgress.self, from: JSONEncoder().encode(progress)), progress)
-        XCTAssertEqual(PreparationProgress.registrationMilestone, 1.0 / 3.0)
-        XCTAssertEqual(progress.stopped(failed: false, detail: "保存进度").fraction, 0.8)
-        XCTAssertEqual(progress.stopped(failed: false, detail: "").displayTitle, "已暂停")
-        let old = Data(#"{"stage":"screening","fraction":0.4,"title":"初筛","detail":"节点"}"#.utf8)
-        XCTAssertEqual(try JSONDecoder().decode(PreparationProgress.self, from: old).displayTitle, "8/14 初筛")
+    func testTraceRequiresHTTP200AndExactlyOneVerifiedMarker() {
+        func reply(_ status: Int, _ body: String) -> Data { Data("HTTP/1.1 \(status) Result\r\n\r\n\(body)".utf8) }
+        XCTAssertTrue(NodeQualityProbe.verified(reply(200, "warp=plus\r\n")))
+        XCTAssertFalse(NodeQualityProbe.verified(reply(302, "warp=on\n")))
+        XCTAssertFalse(NodeQualityProbe.verified(reply(200, "warp=on\nwarp=off\n")))
+        XCTAssertFalse(NodeQualityProbe.verified(reply(200, "warp=off\n")))
+    }
+    func testRetainingAnOlderNodeDoesNotRestartItsLifetime() throws {
+        var account = WARPAccount.make(kind: .wg)
+        account.id = "test"; account.token = "test"; account.ipv4 = "172.16.0.2"
+        account.state = .registered; account.peerPublicKey = WARPConfiguration.peerKey
+        let settings = UserSettings(), first = Date(timeIntervalSince1970: 1_790_000_000)
+        let old = ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: [20, 21, 22, 24], testedAt: first, qualityVersion: 4)
+        let previous = try NodeCache(account: account, results: [old], now: first, settings: settings)
+        let later = first.addingTimeInterval(86_400)
+        let new = ProbeResult(endpoint: WARPEndpoint.fixtures[1], samples: [30, 31, 32, 34], testedAt: later, qualityVersion: 4)
+        let updated = try NodeCache(account: account, results: [old, new], now: later, settings: settings, previous: previous)
+        XCTAssertEqual(updated.createdAt, later)
+        XCTAssertEqual(updated.expiry(settings: settings), previous.expiresAt)
+        XCTAssertTrue(updated.isValid(for: account, now: later, settings: settings))
+        XCTAssertFalse(updated.isValid(for: account, now: previous.expiresAt, settings: settings))
+    }
+    func testLegacyPermanentCacheRemainsUsableUntilManualRefresh() throws {
+        var account = WARPAccount.make(kind: .wg)
+        account.id = "legacy"; account.token = "test"; account.ipv4 = "172.16.0.2"
+        account.state = .registered; account.peerPublicKey = WARPConfiguration.peerKey
+        var settings = UserSettings(); settings.strength = .low
+        let now = Date()
+        let seed = ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: [40, 43, 39], testedAt: now, qualityVersion: 4)
+        let cache = try NodeCache(account: account, results: [seed], now: now, settings: settings)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(cache)) as? [String: Any])
+        let profile: [String: Any] = ["strength":"low", "downloadEnabled":true, "minimumMbps":3]
+        var row = try XCTUnwrap((json["results"] as? [[String: Any]])?.first)
+        row["qualityVersion"] = 3; row["googleSuccesses"] = 1; row["downloadMbps"] = [12]; row["qualityProfile"] = profile
+        json["schema"] = 4; json["qualityProfile"] = profile; json["results"] = [row]
+        let legacy = try JSONDecoder().decode(NodeCache.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertFalse(legacy.isValid(for: account, now: now, settings: settings))
+        settings.cacheNeverExpires = true
+        XCTAssertTrue(legacy.isValid(for: account, now: now, settings: settings))
+    }
+    func testRemovedDownloadPreferencesAreIgnoredOnUpgrade() throws {
+        let old = Data(#"{"strength":"high","downloadTestEnabled":true,"minimumDownloadMbps":9001,"probeTimeout":7}"#.utf8)
+        let settings = try JSONDecoder().decode(UserSettings.self, from: old).validated()
+        XCTAssertEqual(settings.strength, .high)
+        XCTAssertEqual(settings.probeTimeout, 7)
+        let saved = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
+        XCTAssertFalse(saved.contains("downloadTestEnabled"))
+        XCTAssertFalse(saved.contains("minimumDownloadMbps"))
     }
 }

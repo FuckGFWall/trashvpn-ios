@@ -4,7 +4,7 @@ import XCTest
 
 final class OptimizationResumeTests: XCTestCase {
     private let start = Date(timeIntervalSince1970: 1_790_000_000)
-    private var settings: UserSettings { var value = UserSettings(); value.strength = .low; return value }
+    private var settings: UserSettings { var value = UserSettings().forProtocol(.wg); value.strength = .low; return value }
     private func account(_ kind: WARPProtocol = .wg) -> WARPAccount {
         var value = WARPAccount.make(kind: kind)
         value.id = "resume-test"; value.token = "mock"; value.ipv4 = "172.16.0.2"
@@ -18,134 +18,24 @@ final class OptimizationResumeTests: XCTestCase {
     }
     private func directory() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) }
 
-    func testAlternatePortsFitEveryWGBudgetAndMatchTheAddressFamily() {
-        let campus = "8.35.211.127:864"
-        XCTAssertEqual(Set(EndpointCatalog.alternatePorts).count, 50)
-        for kind in [WARPProtocol.wg, .awg] {
-            for family in IPAddressFamily.allCases {
-                for strength in UserSettings.Strength.allCases {
-                    let primary = EndpointCatalog.candidates(account: account(kind), previous: nil, family: family, limit: strength.candidates)
-                    let fallback = EndpointCatalog.supplementalCandidates(for: primary)
-                    XCTAssertEqual(fallback.count, primary.count)
-                    XCTAssertLessThanOrEqual(fallback.count, strength.candidates)
-                    XCTAssertEqual(Set(fallback.map(\.id)).count, fallback.count)
-                    XCTAssertTrue(fallback.allSatisfy { $0.kind == kind && $0.family == family })
-                    XCTAssertTrue(Set(EndpointCatalog.alternatePorts).isSubset(of: Set(fallback.map(\.port))))
-                    if family == .ipv4 {
-                        XCTAssertTrue(primary.prefix(12).contains { $0.address == campus })
-                        XCTAssertEqual(fallback.first?.address, campus)
-                    }
-                }
-            }
-        }
-    }
-
-    func testRelaunchAfterFirstAlternateHitUsesThatPortAndSkipsCompletedWork() async throws {
+    func testCompletedWavesAndVerifiedNodesSurviveRelaunch() async throws {
+        let root = directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = OptimizationCheckpointStore(root: root)
         let identity = account()
-        let nodes = EndpointCatalog.candidates(account: identity, previous: nil, limit: settings.strength.candidates)
-        let root = directory(); defer { try? FileManager.default.removeItem(at: root) }
-        let store = OptimizationCheckpointStore(root: root)
-        let initial = OptimizationCheckpoint(account: identity, settings: settings, candidates: nodes, now: start)
-        let journal = OptimizationJournal(initial, store: store)
-        var firstPass = [WARPEndpoint]()
-        var supplement = [WARPEndpoint]()
-        do {
-            _ = try await EndpointProbe.screen(journal: journal, settings: settings, progress: { _ in }) { endpoint, url in
-                if url == WARPConfiguration.testURL { firstPass.append(endpoint); return -1 }
-                XCTAssertEqual(url, WARPConfiguration.literalTraceURL)
-                if !supplement.isEmpty { throw CancellationError() }
-                supplement.append(endpoint)
-                XCTAssertEqual(endpoint.address, "8.35.211.127:864")
-                return 70
-            }
-            XCTFail("The simulated interruption should stop the scan")
-        } catch is CancellationError {}
-        XCTAssertEqual(firstPass, nodes)
-        let saved = try XCTUnwrap(store.load(.wg, family: .ipv4))
-        XCTAssertEqual(saved.supplementalScreening, true)
-        XCTAssertTrue(saved.isValid(account: identity, settings: settings, now: start))
-        var resumed = [WARPEndpoint]()
-        let result = try await EndpointProbe.screen(journal: OptimizationJournal(saved, store: store), settings: settings, progress: { _ in }) { endpoint, url in
-            XCTAssertEqual(url, WARPConfiguration.literalTraceURL)
-            XCTAssertEqual(endpoint.port, 864)
-            XCTAssertNotEqual(endpoint, supplement.first)
-            resumed.append(endpoint)
-            return 82
-        }
-        XCTAssertEqual(result.map(\.endpoint), supplement + resumed)
-        XCTAssertEqual(Set(result.map { $0.endpoint.host }).count, settings.strength.qualityCandidates)
-    }
-
-    func testMasqueSupplementRetriesOnlyItsOwnCandidatesAndEarlyStopsOnPrimarySuccess() async throws {
-        let identity = account(.masque)
-        var config = settings; config.tunnelProtocol = .masque
-        let nodes = EndpointCatalog.candidates(account: identity, previous: nil)
-        for primarySucceeds in [false, true] {
-            let root = directory(); defer { try? FileManager.default.removeItem(at: root) }
-            let journal = OptimizationJournal(OptimizationCheckpoint(account: identity, settings: config, candidates: nodes),
-                store: OptimizationCheckpointStore(root: root))
-            var primary = [WARPEndpoint](), retry = [WARPEndpoint]()
-            let results = try await EndpointProbe.screen(journal: journal, settings: config, progress: { _ in }) { endpoint, url in
-                if url == WARPConfiguration.testURL { primary.append(endpoint); return primarySucceeds ? 85 : -1 }
-                XCTAssertEqual(url, WARPConfiguration.literalTraceURL)
-                retry.append(endpoint)
-                return -1
-            }
-            XCTAssertEqual(primary, primarySucceeds ? Array(nodes.prefix(config.strength.qualityCandidates)) : nodes)
-            XCTAssertEqual(retry, primarySucceeds ? [] : nodes)
-            XCTAssertEqual(results.count, primarySucceeds ? config.strength.qualityCandidates : 0)
-        }
-    }
-
-    func testScreeningAlternateUsesTheLiteralAddressAndAcceptsCloudflareHEADRedirect() throws {
-        let controller = try ProbeController.allocate()
-        let url = controller.url(endpoint: WARPEndpoint.fixtures[0], timeout: 5, target: WARPConfiguration.literalTraceURL)
-        let items = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
-        XCTAssertEqual(items.first { $0.name == "url" }?.value, "https://1.1.1.1/cdn-cgi/trace")
-        XCTAssertEqual(items.first { $0.name == "expected" }?.value, "200/302")
-        XCTAssertEqual(EndpointProbe.failureReason(status: 504, response: nil), "timeout")
-        XCTAssertEqual(EndpointProbe.failureReason(status: 503, response: ["message": "lookup: no such host"]), "dns")
-        XCTAssertEqual(EndpointProbe.failureReason(status: 503, response: ["httpStatus": 403]), "http-403")
-    }
-
-    func testRelaunchRestoresCandidateOrderAndIndividualScreeningRounds() throws {
-        let root = directory(); defer { try? FileManager.default.removeItem(at: root) }
-        let identity = account(); var state = initial(identity, settings: settings)
-        let first = state.candidates[0]
-        state.screening[first.id] = ProbeResult(endpoint: first, samples: [130], testedAt: start)
-        try OptimizationCheckpointStore(root: root).save(state)
-        let reopened = try XCTUnwrap(OptimizationCheckpointStore(root: root).load(.wg, family: .ipv4))
-        XCTAssertEqual(reopened, state)
-        XCTAssertTrue(reopened.isValid(account: identity, settings: settings, now: start.addingTimeInterval(60)))
-        XCTAssertEqual(reopened.screening[first.id]?.samples, [130])
-        XCTAssertEqual(reopened.candidates, state.candidates)
-    }
-
-    func testDownloadCheckpointSurvivesKillWithoutRepeatingCompletedRounds() async throws {
-        let root = directory(); defer { try? FileManager.default.removeItem(at: root) }
-        let files = OptimizationCheckpointStore(root: root); let identity = account()
-        var state = initial(identity, settings: settings)
-        let first = state.candidates[0]
-        state.screening[first.id] = ProbeResult(endpoint: first, samples: [100, 110], testedAt: start)
-        state.finalists = [first]
+        let state = initial(identity, settings: settings)
         let journal = OptimizationJournal(state, store: files)
-        await journal.publish(.progress(.init(stage: .downloading, fraction: 0.9, title: "下载测速 2/2", detail: "节点 1/1")), to: { _ in })
-        let partial = ProbeResult(endpoint: first, samples: [100, 110, 100, 110, 100], testedAt: start,
-            downloadMbps: [12], googleSuccesses: 2, qualityVersion: 2)
-        try await journal.sample(partial)
-        let recovered = try XCTUnwrap(OptimizationCheckpointStore(root: root).load(.wg, family: .ipv4))
-        XCTAssertTrue(recovered.isValid(account: identity, settings: settings, now: start.addingTimeInterval(300)))
-        XCTAssertEqual(recovered.partial, partial)
-        XCTAssertEqual(recovered.progress.fraction, 0.9)
-        XCTAssertTrue(recovered.completed.isEmpty)
-        var finished = partial; finished.downloadMbps = [12, 11]
-        let newProcess = OptimizationJournal(recovered, store: files)
-        try await newProcess.finish(finished)
-        let completed = try XCTUnwrap(files.load(.wg, family: .ipv4))
-        XCTAssertNil(completed.partial)
-        XCTAssertEqual(completed.completed, [finished])
-        XCTAssertEqual(completed.id, state.id)
-        XCTAssertTrue(completed.isValid(account: identity, settings: settings, now: start.addingTimeInterval(301)))
+        try await journal.advance(waveSize: 2, passed: state.candidates)
+        var saved = try XCTUnwrap(files.load(.wg, family: .ipv4))
+        XCTAssertEqual(saved.cursor, 2)
+        XCTAssertEqual(saved.pending, state.candidates)
+        XCTAssertTrue(saved.isValid(account: identity, settings: settings, now: start))
+        let result = ProbeResult(endpoint: state.candidates[0], samples: [100, -1, 120], testedAt: start, qualityVersion: 4)
+        try await journal.finish(result)
+        saved = try XCTUnwrap(files.load(.wg, family: .ipv4))
+        XCTAssertEqual(saved.pending, [state.candidates[1]])
+        XCTAssertEqual(saved.completed, [result])
+        XCTAssertTrue(saved.isValid(account: identity, settings: settings, now: start))
     }
 
     func testCheckpointExpiryAlwaysUsesOriginalStartForEveryCacheDuration() throws {
@@ -185,9 +75,10 @@ final class OptimizationResumeTests: XCTestCase {
 
     func testMalformedOrCrossEndpointMeasurementsCannotBeResumed() throws {
         let identity = account(); var state = initial(identity, settings: settings)
-        state.screening[state.candidates[0].id] = ProbeResult(endpoint: state.candidates[0], samples: [1, 2, 3], testedAt: start)
+        state.pending = [state.candidates[0]]
         XCTAssertFalse(state.isValid(account: identity, settings: settings, now: start))
-        state.screening = [:]; state.finalists = [state.candidates[0]]
+        state.cursor = 1
+        state.pending.append(state.candidates[0])
         XCTAssertFalse(state.isValid(account: identity, settings: settings, now: start))
         let root = directory(); defer { try? FileManager.default.removeItem(at: root) }
         let files = OptimizationCheckpointStore(root: root)
@@ -216,7 +107,7 @@ final class OptimizationResumeTests: XCTestCase {
     func testRestoringConnectionsCannotMoveProgressBarBackwards() async throws {
         let root = directory(); defer { try? FileManager.default.removeItem(at: root) }
         var state = initial(account(), settings: settings)
-        state.progress = .init(stage: .downloading, fraction: 0.92, title: "下载测速", detail: "已完成一轮")
+        state.progress = .init(stage: .retesting, fraction: 0.92, title: "下载测速", detail: "已完成一轮")
         let files = OptimizationCheckpointStore(root: root)
         let journal = OptimizationJournal(state, store: files)
         await journal.publish(.progress(.init(stage: .retesting, fraction: 0.72, title: "恢复节点测速连接", detail: "重新预热",
@@ -224,7 +115,7 @@ final class OptimizationResumeTests: XCTestCase {
         let snapshot = await journal.snapshot()
         XCTAssertEqual(snapshot.progress.fraction, 0.92)
         XCTAssertEqual(snapshot.progress.title, "恢复节点测速连接")
-        XCTAssertEqual(snapshot.progress.displayTitle, "10/14 恢复节点测速连接 · 2/4 测速节点")
+        XCTAssertEqual(snapshot.progress.displayTitle, "9/12 恢复节点测速连接 · 2/4 测速节点")
         XCTAssertEqual(try files.load(.wg, family: .ipv4)?.progress, snapshot.progress)
     }
 

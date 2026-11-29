@@ -7,25 +7,30 @@ import UIKit
 @MainActor
 final class VPNModel: ObservableObject {
     @Published var status: NEVPNStatus = .invalid
-    @Published private(set) var selected = WARPEndpoint.fixtures[0]
+    @Published private(set) var selected = WARPEndpoint.fixtures(for: UserSettings().tunnelProtocol)[0]
     @Published private(set) var settings = UserSettings()
     @Published private(set) var progress = PreparationProgress.initial
+    @Published private(set) var optimizationCompletedAt: Date?
+    @Published private var completedOptimizationStage: PreparationProgress?
+    @Published private var hideOptimizationStatus = false
+    @Published private var connectionProgress: LocalizedText?
     @Published private(set) var automaticSelection = true
     @Published private(set) var switching = false
     @Published private(set) var disconnectingForOptimization = false
-    @Published private(set) var measurementKind: NodeMeasurementKind?
-    @Published private(set) var testingNodeID: String?
+    @Published private(set) var measuring = false
+    @Published private(set) var testingNodeIDs = Set<String>()
+    @Published private var verifiedRuntime: ActiveTunnelState?
+    private var connectionTask: Task<Void, Never>?
+    private var stoppingConnection = false
     @Published private(set) var measurements: [String: NodeMeasurement] = [:]
     @Published private(set) var connectionLocation: ConnectionLocation?
+    @Published private(set) var connectionLatency: Int?
     @Published private(set) var preparingApp = false
+    @Published private(set) var hasLoadedVPNStatus = false
     @Published private(set) var authorizingVPN = false
     private let networkAccessPrimer = NetworkAccessPrimer()
-    @Published private(set) var locatingConnection = false
-    private var locationTask: Task<Void, Never>?
-    private var locationKey: String?
     private var measurementTask: Task<Void, Never>?
     private var measurementOrigin: CachedNodeChoice?
-    var measuring: Bool { measurementKind != nil }
     var displaySelected: WARPEndpoint { measurementOrigin?.endpoint ?? selected }
     var displayAutomatic: Bool { measurementOrigin?.automatic ?? automaticSelection }
     var selectionUnavailable: Bool { switching || scanning || measuring || disconnectingForOptimization || active && !connected }
@@ -89,7 +94,29 @@ final class VPNModel: ObservableObject {
     private var taskCacheLifetime: TimeInterval?
 
     var active: Bool { [.connected, .connecting, .reasserting, .disconnecting].contains(status) }
-    var connected: Bool { status == .connected }
+    private var systemConnected: Bool { status == .connected }
+    var connected: Bool { systemConnected && verifiedRuntime != nil && verifiedRuntime == runtimeState }
+    var displayedVPNStatus: NEVPNStatus {
+        if authorizingVPN && !active || systemConnected && !connected { return .connecting }
+        return status
+    }
+    var homeProgressTitle: String? {
+        if let connectionProgress { return connectionProgress.localized(in: settings.language) }
+        if displayedVPNStatus == .connecting || displayedVPNStatus == .reasserting || switching {
+            return LocalizedText(statusLabel).localized(in: settings.language)
+        }
+        guard !active, !hideOptimizationStatus else { return nil }
+        if let completedOptimizationStage {
+            return completedOptimizationStage.localizedDisplayTitle(in: settings.language)
+        }
+        if scanning || resumablePreparation || progress.stage == .failed {
+            return progress.localizedDisplayTitle(in: settings.language)
+        }
+        return nil
+    }
+    var showsPreparationDetail: Bool {
+        scanning || disconnectingForOptimization || (!active && !hideOptimizationStatus && (resumablePreparation || progress.stage == .failed))
+    }
     var cacheIsFresh: Bool {
         guard let cache, let account = try? accounts.load(selected.kind) else { return false }
         return cache.isValid(for: account, now: Date(), family: addressFamily, settings: cacheValidationSettings)
@@ -98,9 +125,8 @@ final class VPNModel: ObservableObject {
         "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "1.0.1") (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") ?? ""))"
     }
     var statusLabel: String {
-        if authorizingVPN && !active { return "正在连接" }
         if switching { return "正在切换" }
-        switch status {
+        switch displayedVPNStatus {
         case .connected: return "已连接"
         case .connecting: return "正在连接"
         case .disconnecting: return "正在断开"
@@ -115,7 +141,11 @@ final class VPNModel: ObservableObject {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
             || NSClassFromString("XCTestCase") != nil { return }
         preparingApp = true
-        defer { preparingApp = false }
+        defer {
+            hasLoadedVPNStatus = true
+            preparingApp = false
+            verifyRestoredTunnel()
+        }
         do {
             guard let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap(Int.init) else {
                 throw UpgradeResetError.invalidJournal
@@ -133,6 +163,7 @@ final class VPNModel: ObservableObject {
         initialized = true
         if offlineSettingsRoot == nil {
             Diagnostics.reset("app")
+            VPNWidgetState.prepareLink()
             networkAccessPrimer.start()
         }
         do { settings = try UserSettings.load(root: offlineSettingsRoot) } catch { fail(error); return }
@@ -201,6 +232,7 @@ final class VPNModel: ObservableObject {
         let old = settings
         try value.save(root: offlineSettingsRoot)
         settings = value
+        if old.language != value.language, offlineSettingsRoot == nil { VPNWidgetState.reload() }
         if !value.autoConnectAfterOptimization { pendingAutoConnect = nil }
         if offlineSettingsRoot == nil { UserDefaults.standard.set(value.tunnelProtocol.rawValue, forKey: "selectedProtocol") }
         if connected, old.tunnelProtocol != value.tunnelProtocol {
@@ -215,6 +247,7 @@ final class VPNModel: ObservableObject {
         }
         let changed = old.tunnelProtocol != value.tunnelProtocol || old.measurementFingerprint != value.measurementFingerprint
         if changed {
+            completedOptimizationStage = nil
             selected = WARPEndpoint.fixtures(for: value.tunnelProtocol)[0]
             cache = nil; endpoints = []; results = [:]; trace = ""; errorMessage = nil
         }
@@ -222,10 +255,10 @@ final class VPNModel: ObservableObject {
     }
 
     func chooseAutomatic() {
-        guard !selectionUnavailable, let cache, let fastest = fastestNode(in: cache) else { return }
-        if connected { beginNodeSwitch(to: fastest, automatic: true); return }
+        guard !selectionUnavailable, let cache, let first = preferredNode(in: cache) else { return }
+        if connected { beginNodeSwitch(to: first, automatic: true); return }
         automaticSelection = true; UserDefaults.standard.set("auto", forKey: choiceKey)
-        selected = fastest
+        selected = first
     }
     func chooseNode(_ endpoint: WARPEndpoint) {
         guard !selectionUnavailable, cache?.results.contains(where: { $0.endpoint == endpoint }) == true else { return }
@@ -235,16 +268,22 @@ final class VPNModel: ObservableObject {
     }
 
     private func beginNodeSwitch(to endpoint: WARPEndpoint, automatic: Bool) {
-        guard cacheIsFresh else { fail(WARPError.message("节点缓存已过期，请先断开 VPN 更新节点。")); return }
-        switching = true; invalidateVerification(); message = "正在切换到 \(endpoint.address)"
+        guard cacheIsFresh, let cache else { fail(WARPError.message("节点缓存已过期，请先断开 VPN 更新节点。")); return }
+        let previous = runtimeState
+        let candidates = automatic ? CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements) : [endpoint]
+        switching = true; invalidateVerification()
         switchingTask = Task { [self] in
-            defer { switching = false; switchingTask = nil }
+            defer { switching = false; switchingTask = nil; endBackgroundExecution(); refreshStatus() }
             do {
-                let state = try await hotSwitch(to: endpoint, automatic: automatic)
-                acceptRuntime(state)
-                storeChoice(endpoint: endpoint, automatic: automatic)
-                message = "已热切换到 \(endpoint.address)"
-            } catch { fail(error) }
+                try await verifyCandidates(candidates, automatic: automatic)
+                storeChoice(endpoint: selected, automatic: automatic)
+            } catch {
+                if let previous, !automatic, systemConnected {
+                    do { try await verifyCandidates([previous.endpoint], automatic: previous.automatic) }
+                    catch { stopUnverifiedConnection() }
+                } else { stopUnverifiedConnection() }
+                if !Task.isCancelled { fail(error) }
+            }
         }
     }
 
@@ -257,9 +296,13 @@ final class VPNModel: ObservableObject {
             do {
                 if let cached = try CachedTunnelTarget.load(kind: kind, running: running, latest: settings, accounts: accounts, caches: caches),
                    let choice = CachedNodeChoice.resolve(cached, stored: UserDefaults.standard.string(forKey: nodeChoiceKey(kind, family: running.addressFamily)), measurements: NodeMeasurementStore().load(for: cached)) {
-                    let state = try await hotSwitch(to: choice.endpoint, automatic: choice.automatic)
-                    acceptRuntime(state); cache = cached; apply(cached)
-                    storeChoice(endpoint: choice.endpoint, automatic: choice.automatic)
+                    let candidates = choice.automatic
+                        ? CachedNodeChoice.rankedEndpoints(in: cached, measurements: NodeMeasurementStore().load(for: cached))
+                        : [choice.endpoint]
+                    try await verifyCandidates(candidates, automatic: choice.automatic)
+                    cache = cached; apply(cached)
+                    syncConnectionLatency()
+                    storeChoice(endpoint: selected, automatic: choice.automatic)
                     progress = .init(stage: .ready, fraction: 1, title: "连接已就绪", detail: "已使用本地缓存热切换协议")
                     message = "已热切换至 \(kind.label)，VPN 保持连接"
                 } else {
@@ -276,6 +319,7 @@ final class VPNModel: ObservableObject {
                 }
             } catch {
                 if !disconnectingForPreparation {
+                    if runtimeState?.endpoint.kind == kind { stopUnverifiedConnection() }
                     do {
                         try previousSettings.save(); settings = previousSettings
                         UserDefaults.standard.set(previousSettings.tunnelProtocol.rawValue, forKey: "selectedProtocol")
@@ -284,12 +328,13 @@ final class VPNModel: ObservableObject {
                 fail(error)
             }
             switching = false; switchingTask = nil
+            endBackgroundExecution()
             refreshStatus()
         }
     }
 
     private func hotSwitch(to endpoint: WARPEndpoint, automatic: Bool, measurementCache: NodeCache? = nil) async throws -> ActiveTunnelState {
-        guard connected, let session = manager?.connection as? NETunnelProviderSession,
+        guard systemConnected, let session = manager?.connection as? NETunnelProviderSession,
               let current = runtimeState else { throw WARPError.message("当前隧道不支持热切换，请重新连接一次。") }
         let request = TunnelSwitchRequest(id: UUID(), sessionID: current.sessionID, expectedRevision: current.revision,
             endpoint: endpoint, automatic: automatic, measurementCacheCreatedAt: measurementCache?.createdAt)
@@ -304,7 +349,7 @@ final class VPNModel: ObservableObject {
             return state
         } catch {
             // A lost acknowledgement must not make the UI claim a node the provider is no longer using.
-            if let state = try? await queryRuntime(session), state.sessionID == request.sessionID {
+            if let state = try? await queryRuntime(session), state.sessionID == request.sessionID, systemConnected {
                 if request.isConfirmed(by: state), [.connected, .reasserting].contains(session.status) { return state }
                 acceptRuntime(state)
             } else { manager?.connection.stopVPNTunnel() }
@@ -333,36 +378,92 @@ final class VPNModel: ObservableObject {
     }
     private func acceptRuntime(_ state: ActiveTunnelState) {
         guard state.settings.tunnelProtocol == state.endpoint.kind, state.endpoint.family == state.settings.addressFamily else { return }
+        if runtimeState != state { clearConnectionVerification() }
         runtimeState = state; runningSettings = state.settings; selected = state.endpoint; automaticSelection = state.automatic
-        if !measuring { storeChoice(endpoint: state.endpoint, automatic: state.automatic) }
-        refreshConnectionLocation()
     }
     private func invalidateVerification() { verificationID = UUID(); verifying = false; trace = "" }
 
-    private func clearConnectionLocation() {
-        locationTask?.cancel(); locationTask = nil; locationKey = nil
-        connectionLocation = nil; locatingConnection = false
+    private func clearConnectionVerification() {
+        verifiedRuntime = nil; connectionLocation = nil; connectionLatency = nil
     }
 
-    private func refreshConnectionLocation() {
-        guard connected, !measuring, let runtimeState else { return }
-        let key = "\(runtimeState.sessionID):\(runtimeState.revision):\(runtimeState.endpoint.id)"
-        guard key != locationKey else { return }
-        clearConnectionLocation()
-        locationKey = key; locatingConnection = true
-        let configuration = runtimeState.settings
-        locationTask = Task { [weak self] in
+    private func verifyCurrentTunnel() async throws -> LiveNodeProbe.Trace {
+        guard systemConnected, let runtime = runtimeState else { throw WARPError.message("无法读取隧道状态。") }
+        let trace = try await LiveNodeProbe.verify(settings: runtime.settings)
+        try Task.checkCancellation()
+        guard manager?.connection.status == .connected, runtimeState == runtime, !stoppingConnection else {
+            throw WARPError.message("VPN 已断开。")
+        }
+        return trace
+    }
+
+    private func markConnected(_ trace: LiveNodeProbe.Trace) {
+        verifiedRuntime = runtimeState
+        if !measuring { VPNWidgetState.setVerifiedSession(runtimeState?.sessionID) }
+        connectionLocation = trace.location
+        connectionLatency = trace.milliseconds
+        message = "隧道已建立"
+        Diagnostics.record("WARP verified endpoint=\(selected.id) delay=\(trace.milliseconds)ms", process: "app")
+    }
+
+    private func verifyCandidates(_ candidates: [WARPEndpoint], automatic: Bool, startingConnection: Bool = false) async throws {
+        clearConnectionVerification()
+        defer { connectionProgress = nil }
+        let attempts = Array(candidates.prefix(automatic ? 5 : 1))
+        for (index, endpoint) in attempts.enumerated() {
+            try Task.checkCancellation()
+            guard !stoppingConnection else { break }
+            let attempt: LocalizedText = "正在验证节点 \(index + 1)/\(attempts.count) · \(endpoint.address)"
+            connectionProgress = attempt
+            message = attempt
             do {
-                let location = try await ConnectionLocation.fetch(settings: configuration)
-                try Task.checkCancellation()
-                guard let self, self.connected, self.locationKey == key else { return }
-                self.connectionLocation = location
-                Diagnostics.record("connection location country=\(location.country) colo=\(location.colo)", process: "app")
+                if startingConnection, index == 0 {
+                    try await waitForTunnel()
+                } else if startingConnection, automatic, !systemConnected {
+                    try await waitUntilDisconnected()
+                    try await startTunnel(to: endpoint, automatic: true)
+                    try await waitForTunnel()
+                } else if runtimeState?.endpoint != endpoint || runtimeState?.automatic != automatic {
+                    acceptRuntime(try await hotSwitch(to: endpoint, automatic: automatic))
+                }
+                let trace = try await verifyCurrentTunnel()
+                markConnected(trace)
+                syncConnectionLatency()
+                return
             } catch {
-                if !Task.isCancelled { Diagnostics.record("connection location unavailable: \(error.localizedDescription)", process: "app") }
+                try Task.checkCancellation()
+                Diagnostics.record("WARP rejected endpoint=\(endpoint.id): \(error.localizedDescription)", process: "app")
             }
-            guard let self, self.locationKey == key else { return }
-            self.locatingConnection = false; self.locationTask = nil
+        }
+        throw WARPError.message("尝试的节点均未通过 WARP 连通验证。")
+    }
+
+    private func stopUnverifiedConnection() {
+        stoppingConnection = true
+        VPNWidgetState.setVerifiedSession(nil)
+        connectionProgress = nil
+        clearConnectionVerification()
+        manager?.connection.stopVPNTunnel()
+    }
+
+    private func verifyRestoredTunnel() {
+        guard hasLoadedVPNStatus, systemConnected, !connected, !switching, !measuring, !stoppingConnection, connectionTask == nil,
+              let runtime = runtimeState else { return }
+        connectionTask = Task { [self] in
+            defer { connectionTask = nil; endBackgroundExecution() }
+            do {
+                let cached = try CachedTunnelTarget.load(kind: runtime.endpoint.kind, running: runtime.settings, latest: settings,
+                                                         accounts: accounts, caches: caches)
+                var candidates = [runtime.endpoint]
+                if runtime.automatic, let cached {
+                    candidates += CachedNodeChoice.rankedEndpoints(in: cached, measurements: NodeMeasurementStore().load(for: cached))
+                        .filter { $0 != runtime.endpoint }
+                }
+                try await verifyCandidates(candidates, automatic: runtime.automatic)
+                storeChoice(endpoint: selected, automatic: runtime.automatic)
+            } catch {
+                if !Task.isCancelled { stopUnverifiedConnection(); fail(error) }
+            }
         }
     }
 
@@ -370,72 +471,103 @@ final class VPNModel: ObservableObject {
         let index = endpoints.firstIndex(of: endpoint).map { $0 + 1 } ?? 1
         return "\(endpoint.kind.label)\(String(format: "%02d", index))"
     }
-    var automaticEndpoint: WARPEndpoint { cache.flatMap { fastestNode(in: $0) } ?? displaySelected }
-    func latency(for endpoint: WARPEndpoint) -> Int? { measurements[endpoint.id]?.latencyMS ?? results[endpoint.id]?.median.map(Int.init) }
-    func speed(for endpoint: WARPEndpoint) -> Double? { measurements[endpoint.id]?.downloadMbps ?? results[endpoint.id]?.speedMbps }
-    private func fastestNode(in cache: NodeCache) -> WARPEndpoint? {
+    var automaticEndpoint: WARPEndpoint {
+        if active, displayAutomatic { return displaySelected }
+        return cache.flatMap { preferredNode(in: $0) } ?? displaySelected
+    }
+    func latency(for endpoint: WARPEndpoint) -> Int? {
+        if connected, endpoint == selected, let connectionLatency { return connectionLatency }
+        return measurements[endpoint.id]?.latencyMS ?? results[endpoint.id]?.median.map(Int.init)
+    }
+
+    private func syncConnectionLatency() {
+        guard let cache, let connectionLatency, cache.results.contains(where: { $0.endpoint == selected }) else { return }
+        measurements[selected.id] = NodeMeasurement(latencyMS: connectionLatency)
+        do { try NodeMeasurementStore().save(measurements, for: cache) }
+        catch { Diagnostics.record("could not save connected node latency: \(error.localizedDescription)", process: "app") }
+    }
+    private func preferredNode(in cache: NodeCache) -> WARPEndpoint? {
         CachedNodeChoice.resolve(cache, stored: "auto", measurements: measurements)?.endpoint
     }
 
-    func testCachedNodes(_ kind: NodeMeasurementKind) {
-        if measurementKind == kind { measurementTask?.cancel(); return }
-        guard canTestCachedNodes, let cached = cache else { return }
-        measurementOrigin = CachedNodeChoice(endpoint: selected, automatic: automaticSelection)
-        measurementKind = kind; invalidateVerification(); clearConnectionLocation(); errorMessage = nil
+    func testCachedNodes() {
+        if measuring { measurementTask?.cancel(); return }
+        guard canTestCachedNodes, let cached = cache, let account = try? accounts.load(selected.kind) else { return }
+        let original = CachedNodeChoice(endpoint: selected, automatic: automaticSelection)
+        let liveSession = connected ? runtimeState?.sessionID : nil
+        let configuration = effectiveSettings
+        measurementOrigin = original
+        measuring = true; errorMessage = nil
         measurementTask = Task { [self] in
             defer {
-                testingNodeID = nil; measurementKind = nil; measurementOrigin = nil; measurementTask = nil
-                refreshConnectionLocation()
+                testingNodeIDs.removeAll(); measuring = false; measurementOrigin = nil; measurementTask = nil
                 endBackgroundExecution()
+                verifyRestoredTunnel()
             }
             do {
-                if !connected {
-                    await connect()
-                    if let errorMessage { throw WARPError.message(LocalizedText(errorMessage)) }
-                    try await VPNConnectionAwaiter.wait(status: { self.manager?.connection.status ?? .invalid }, refresh: { self.refreshStatus() })
-                }
-                guard let original = measurementOrigin, let sessionID = runtimeState?.sessionID else { throw WARPError.message("无法读取隧道状态。") }
-                for (index, result) in cached.results.enumerated() {
-                    try Task.checkCancellation()
-                    guard manager?.connection.status == .connected, runtimeState?.sessionID == sessionID else { throw WARPError.message("VPN 已断开，测试已停止。") }
-                    let endpoint = result.endpoint
-                    testingNodeID = endpoint.id
-                    message = "\(kind == .latency ? "延迟测试" : "下载测速") · \(index + 1)/\(cached.results.count) · \(nodeName(endpoint))"
-                    var value: Double = -1
-                    do {
-                        if selected != endpoint {
-                            acceptRuntime(try await hotSwitch(to: endpoint, automatic: original.automatic, measurementCache: cached))
-                        }
-                        value = try await LiveNodeProbe.measure(kind, settings: effectiveSettings)
+                if let liveSession {
+                    for (index, result) in cached.results.enumerated() {
                         try Task.checkCancellation()
-                    } catch {
-                        if Task.isCancelled { throw CancellationError() }
-                        Diagnostics.record("cached test \(kind.rawValue) \(endpoint.id) failed: \(error.localizedDescription)", process: "app")
+                        guard systemConnected, runtimeState?.sessionID == liveSession, !stoppingConnection else {
+                            throw WARPError.message("VPN 已断开，测试已停止。")
+                        }
+                        let endpoint = result.endpoint
+                        testingNodeIDs = [endpoint.id]
+                        message = "延迟测试 · \(index + 1)/\(cached.results.count) · \(nodeName(endpoint))"
+                        var delay = -1
+                        do {
+                            if selected != endpoint {
+                                clearConnectionVerification()
+                                acceptRuntime(try await hotSwitch(to: endpoint, automatic: original.automatic, measurementCache: cached))
+                            }
+                            let trace = try await verifyCurrentTunnel()
+                            delay = trace.milliseconds
+                            markConnected(trace)
+                        } catch {
+                            try Task.checkCancellation()
+                            clearConnectionVerification()
+                            Diagnostics.record("cached latency \(endpoint.id) failed: \(error.localizedDescription)", process: "app")
+                        }
+                        try recordLatency(endpoint: endpoint, delay: delay, cache: cached)
                     }
-                    var measurement = measurements[endpoint.id] ?? NodeMeasurement()
-                    if kind == .latency { measurement.latencyMS = value > 0 ? Int(value.rounded()) : -1 }
-                    else { measurement.downloadMbps = value }
-                    measurements[endpoint.id] = measurement
-                    try NodeMeasurementStore().save(measurements, for: cached)
-                    Diagnostics.record("cached test \(kind.rawValue) \(endpoint.id) value=\(value)", process: "app")
+                } else {
+                    try await EndpointProbe.measureLatency(nodes: cached.results.map(\.endpoint), account: account, settings: configuration,
+                        started: { wave in await self.showLatencyWave(wave) },
+                        measured: { endpoint, delay in try await self.recordLatency(endpoint: endpoint, delay: delay, cache: cached) })
                 }
-                message = "\(kind == .latency ? "延迟测试" : "下载测速")完成，VPN 保持连接"
+                message = "延迟测试完成"
             } catch {
                 message = Task.isCancelled ? "测试已停止" : LocalizedText(error.localizedDescription)
-                Diagnostics.record("cached test stopped: \(error.localizedDescription)", process: "app")
+                Diagnostics.record("cached latency stopped: \(error.localizedDescription)", process: "app")
             }
-            testingNodeID = nil
-            // Restore the user's manual choice; automatic mode follows the lowest successful latency.
-            if let original = measurementOrigin, manager?.connection.status == .connected {
-                let endpoint = original.automatic ? fastestNode(in: cached) ?? original.endpoint : original.endpoint
-                do {
-                    if selected != endpoint || automaticSelection != original.automatic {
-                        acceptRuntime(try await hotSwitch(to: endpoint, automatic: original.automatic, measurementCache: cached))
+            if let liveSession, runtimeState?.sessionID == liveSession, systemConnected, !stoppingConnection {
+                // Wait for the cancelled measurement to finish before restoring the selected route.
+                let restore = Task { @MainActor in
+                    let endpoint = original.automatic ? self.preferredNode(in: cached) ?? original.endpoint : original.endpoint
+                    if self.selected != endpoint {
+                        self.clearConnectionVerification()
+                        let state = try await self.hotSwitch(to: endpoint, automatic: original.automatic, measurementCache: cached)
+                        self.acceptRuntime(state)
                     }
-                    storeChoice(endpoint: endpoint, automatic: original.automatic)
-                } catch { message = "测试已结束，当前节点保持连接；恢复原选择失败：\(error.localizedDescription)" }
+                }
+                do { try await restore.value }
+                catch { Diagnostics.record("latency restore failed: \(error.localizedDescription)", process: "app") }
+            } else if !active, original.automatic, let first = preferredNode(in: cached) {
+                selected = first
             }
         }
+    }
+
+    private func showLatencyWave(_ endpoints: [WARPEndpoint]) {
+        testingNodeIDs = Set(endpoints.map(\.id))
+        message = "延迟测试"
+    }
+    private func recordLatency(endpoint: WARPEndpoint, delay: Int, cache: NodeCache) throws {
+        try Task.checkCancellation()
+        testingNodeIDs.remove(endpoint.id)
+        measurements[endpoint.id] = NodeMeasurement(latencyMS: delay)
+        try NodeMeasurementStore().save(measurements, for: cache)
+        Diagnostics.record("cached latency \(endpoint.id) value=\(delay)", process: "app")
     }
 
     func cachedExportCount(kind: WARPProtocol, family: IPAddressFamily) throws -> Int {
@@ -449,8 +581,14 @@ final class VPNModel: ObservableObject {
 
     private func refreshStatus() {
         let old = status
+        let wasActive = active
         status = manager?.connection.status ?? .invalid
-        if !connected { clearConnectionLocation() }
+        if !wasActive && active {
+            hideOptimizationStatus = true
+            completedOptimizationStage = nil
+            measurementTask?.cancel()
+        }
+        if !systemConnected { clearConnectionVerification() }
         if active, !switching, let config = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
            let host = config["host"] as? String, let port = config["port"] as? Int {
             if let id = (config["sessionID"] as? String).flatMap(UUID.init(uuidString:)),
@@ -469,23 +607,25 @@ final class VPNModel: ObservableObject {
             }
         }
         if !active {
+            VPNWidgetState.setVerifiedSession(nil)
             runningSettings = nil; runtimeState = nil
-            if selected.kind != settings.tunnelProtocol || selected.family != settings.addressFamily && old != status {
+            stoppingConnection = false
+            if connectionTask == nil && (selected.kind != settings.tunnelProtocol || selected.family != settings.addressFamily && old != status) {
                 selected = WARPEndpoint.fixtures(for: settings.tunnelProtocol)[0]
             }
         }
         if old != status {
             Diagnostics.record("VPN status=\(statusLabel)", process: "app")
-            if connected && !switching { message = "隧道已建立"; refreshConnectionLocation() }
             if [.invalid, .disconnected].contains(status) {
                 trace = ""
-                if foreground && !switching { startPreparation() }
+                if foreground && !switching && connectionTask == nil && !authorizingVPN { startPreparation() }
             }
         }
+        verifyRestoredTunnel()
     }
 
     private func startPreparation(force requestedForce: Bool = false) {
-        guard initialized, foreground, !switching, !measuring, !disconnectingForOptimization else { return }
+        guard initialized, foreground, connectionTask == nil, !switching, !measuring, !disconnectingForOptimization else { return }
         let kind = selected.kind
         let family = addressFamily
         let configuration = effectiveSettings
@@ -529,10 +669,13 @@ final class VPNModel: ObservableObject {
         pendingAutoConnect = nil
         let ticket = UUID(); generation = ticket; taskKind = kind; taskFamily = family; taskFingerprint = configuration.measurementFingerprint
         taskCacheLifetime = configuration.cacheLifetime
+        optimizationCompletedAt = nil
+        completedOptimizationStage = nil
+        hideOptimizationStatus = false
         scanning = true
         resumablePreparation = pending != nil
         progress = pending?.progress ?? .initial
-        message = pending.map { "继续上次优选 · 已保留 \($0.screening.values.reduce(0) { $0 + $1.samples.count }) 轮初筛、\($0.completed.count) 个节点的质量复测" }
+        message = pending.map { "继续上次优选 · 已保留 \($0.cursor) 轮初筛、\($0.completed.count) 个节点的质量复测" }
             ?? "正在检查 \(kind.label) · \(family.label) 注册与\(configuration.cacheDurationText)缓存"
         preparationTask = Task { [self] in
             // The SDK owns process-global state. A protocol switch must await teardown first.
@@ -551,7 +694,10 @@ final class VPNModel: ObservableObject {
                 cache = ready.cache
                 resumablePreparation = false
                 apply(ready.cache)
-                if !ready.reusedCache, settings.autoConnectAfterOptimization { pendingAutoConnect = ticket }
+                if !ready.reusedCache {
+                    optimizationCompletedAt = Date()
+                    if settings.autoConnectAfterOptimization { pendingAutoConnect = ticket }
+                }
                 message = ready.reusedCache ? "已使用 \(kind.label) 节点缓存，无需重复注册或优选（\(family.label)）" : "\(kind.label) · \(family.label) 优选完成，缓存\(configuration.cacheDurationText)"
                 Diagnostics.record("cache \(ready.reusedCache ? "hit" : "saved") protocol=\(kind.rawValue) family=\(family.rawValue)", process: "app")
             } catch {
@@ -560,7 +706,10 @@ final class VPNModel: ObservableObject {
                     message = "已暂停，已完成的探测已保存；回来后会继续优选"
                     progress = progress.stopped(failed: false, detail: message)
                 }
-                else { fail(error) }
+                else if error is EndpointProbe.BudgetReached {
+                    message = "本轮优选时间已到，已保存进度，可继续优选。"
+                    progress = progress.stopped(failed: false, detail: message)
+                } else { fail(error) }
                 resumablePreparation = (try? pendingCheckpoint(kind: kind, settings: configuration)) != nil
             }
             guard generation == ticket else { return }
@@ -574,7 +723,11 @@ final class VPNModel: ObservableObject {
         guard generation == ticket, selected.kind == kind else { return }
         switch update {
         case .status(let text): message = text
-        case .progress(let value): progress = value; message = value.detail
+        case .progress(let value):
+            if value.stage == .ready, progress.stage == .finalizing {
+                completedOptimizationStage = progress
+            }
+            progress = value; message = value.detail
         case .sample(let result):
             resumablePreparation = true
             if !foreground { Diagnostics.record("background measurement saved endpoint=\(result.endpoint.id) rounds=\(result.samples.count)", process: "app") }
@@ -609,27 +762,26 @@ final class VPNModel: ObservableObject {
                 automaticSelection = false; selected = manual
             } else {
                 automaticSelection = true
-                if let fastest = fastestNode(in: cache) { selected = fastest }
+                if let first = preferredNode(in: cache) { selected = first }
             }
         }
     }
 
     func enteredForeground() {
-        foreground = true
         endBackgroundExecution()
+        if let manager, manager.connection.status != status { refreshStatus() }
+        foreground = true
         if !initialized {
             Task { await prepare() }
             return
         }
         if pendingAutoConnect == generation { Task { await connectAfterOptimizationIfReady() } }
         else { startPreparation() }
-        if connected, connectionLocation == nil, locationTask == nil {
-            locationKey = nil; refreshConnectionLocation()
-        }
+        verifyRestoredTunnel()
     }
     func enteredBackground() {
         foreground = false
-        guard scanning || measuring, backgroundTask == .invalid else { return }
+        guard scanning || measuring || connectionTask != nil || switching, backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Continue node preparation") { [weak self] in
             Task { @MainActor in self?.backgroundTimeExpired() }
         }
@@ -690,35 +842,83 @@ final class VPNModel: ObservableObject {
         await connect()
     }
 
-    func connect() async {
-        guard !preparingApp, !authorizingVPN, !scanning, !switching, !disconnectingForOptimization, !active else { return }
-        guard cacheIsFresh else { startPreparation(); return }
-        authorizingVPN = true
-        defer { authorizingVPN = false }
-        do {
-            trace = ""
-            let manager = self.manager ?? NETunnelProviderManager()
-            let config = NETunnelProviderProtocol()
-            config.providerBundleIdentifier = WARPConfiguration.providerID
-            config.serverAddress = selected.address
-            config.providerConfiguration = ["host": selected.host, "port": selected.port, "kind": selected.kind.rawValue,
-                "family": addressFamily.rawValue, "settings": try JSONEncoder().encode(settings),
-                "sessionID": UUID().uuidString, "automatic": automaticSelection]
-            config.disconnectOnSleep = false
-            // IPv6 fake-IP uses ULA space; keep it inside the tunnel's default route.
-            config.excludeLocalNetworks = settings.doNotSetDNS || (!settings.dnsLeakProtection && addressFamily == .ipv4)
-            manager.protocolConfiguration = config
-            manager.localizedDescription = "TrashVPN · WARP"
-            manager.isEnabled = true
-            try await VPNAuthorizationFlow.start(save: { try await manager.saveToPreferences() },
-                reload: { try await manager.loadFromPreferences(); self.manager = manager },
-                start: { try manager.connection.startVPNTunnel() })
-            message = "正在建立 \(selected.kind.detail) 隧道"
-            refreshStatus()
-        } catch { fail(error) }
+    func handleWidgetAction(_ action: VPNWidgetAction) async {
+        guard initialized else { return }
+        switch action {
+        case .connect:
+            guard !active, connectionTask == nil else { return }
+            if !cacheIsFresh || scanning {
+                startPreparation()
+                await preparationTask?.value
+            }
+            if !active && cacheIsFresh { await connect() }
+        case .disconnect:
+            await switchingTask?.value
+            if active { disconnect() }
+        }
     }
 
-    func disconnect() { pendingAutoConnect = nil; measurementTask?.cancel(); invalidateVerification(); manager?.connection.stopVPNTunnel(); trace = ""; message = "正在断开隧道" }
+    func connect() async {
+        guard !preparingApp, !authorizingVPN, connectionTask == nil, !scanning, !measuring, !switching, !disconnectingForOptimization, !active else { return }
+        guard cacheIsFresh, let cache else { startPreparation(); return }
+        let automatic = automaticSelection
+        let candidates = automatic ? CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements) : [selected]
+        guard let first = candidates.first else { return }
+        selected = first
+        hideOptimizationStatus = true
+        completedOptimizationStage = nil
+        connectionProgress = "正在连接"
+        stoppingConnection = false
+        authorizingVPN = true
+        connectionTask = Task { [self] in
+            defer {
+                authorizingVPN = false; connectionTask = nil; connectionProgress = nil
+                endBackgroundExecution()
+                if !active && errorMessage == nil { startPreparation() }
+            }
+            do {
+                try await startTunnel(to: first, automatic: automatic)
+                authorizingVPN = false
+                try await verifyCandidates(candidates, automatic: automatic, startingConnection: true)
+                storeChoice(endpoint: selected, automatic: automatic)
+            } catch {
+                if active { stopUnverifiedConnection() }
+                if !Task.isCancelled { fail(error) }
+            }
+        }
+        await connectionTask?.value
+    }
+
+    private func waitForTunnel() async throws {
+        try await VPNConnectionAwaiter.wait(status: { self.manager?.connection.status ?? .invalid }, refresh: { self.refreshStatus() })
+    }
+
+    private func startTunnel(to endpoint: WARPEndpoint, automatic: Bool) async throws {
+        trace = ""
+        let manager = self.manager ?? NETunnelProviderManager()
+        let config = NETunnelProviderProtocol()
+        config.providerBundleIdentifier = WARPConfiguration.providerID
+        config.serverAddress = endpoint.address
+        config.providerConfiguration = ["host": endpoint.host, "port": endpoint.port, "kind": endpoint.kind.rawValue,
+            "family": addressFamily.rawValue, "settings": try JSONEncoder().encode(settings),
+            "sessionID": UUID().uuidString, "automatic": automatic]
+        config.disconnectOnSleep = false
+        config.excludeLocalNetworks = settings.doNotSetDNS || (!settings.dnsLeakProtection && addressFamily == .ipv4)
+        manager.protocolConfiguration = config
+        manager.localizedDescription = "TrashVPN · WARP"
+        manager.isEnabled = true
+        try await VPNAuthorizationFlow.start(save: { try await manager.saveToPreferences() },
+            reload: { try await manager.loadFromPreferences(); self.manager = manager },
+            start: { try Task.checkCancellation(); try manager.connection.startVPNTunnel() })
+        message = "正在建立 \(endpoint.kind.detail) 隧道"
+        refreshStatus()
+    }
+
+    func disconnect() {
+        pendingAutoConnect = nil; measurementTask?.cancel(); connectionTask?.cancel()
+        invalidateVerification(); stopUnverifiedConnection()
+        message = "正在断开隧道"
+    }
 
     func verify() async {
         guard connected, !switching, !verifying else { return }
@@ -793,7 +993,7 @@ final class VPNModel: ObservableObject {
         #if DEBUG
         let settings = settings
         let measurements = measurements
-        let measurementStatus = "Cached test: \(measurementKind?.rawValue ?? "none") node=\(testingNodeID ?? "none")\n"
+        let measurementStatus = "Cached test: \(measuring ? "latency" : "none") nodes=\(testingNodeIDs.sorted().joined(separator: ","))\n"
         #endif
         let local = Task.detached(priority: .utility) {
             let cacheStatus: String
@@ -830,20 +1030,15 @@ final class VPNModel: ObservableObject {
             #endif
             if let cache {
                 let quality: [String: Any] = ["schema": cache.schema, "nodes": cache.results.count,
-                    "latencyRounds": cache.results.map { $0.samples.count },
-                    "downloadRounds": cache.results.map { $0.downloadMbps?.count ?? 0 },
-                    "downloadEnabled": cache.results.first?.qualityProfile?.downloadEnabled ?? true,
-                    "minimumMbps": cache.results.first?.qualityProfile?.minimumMbps ?? ProbeResult.minimumMbps]
+                    "latencyRounds": cache.results.map { $0.samples.count }]
                 if let data = try? JSONSerialization.data(withJSONObject: quality, options: [.sortedKeys]) {
                     text += "Quality cache: " + String(decoding: data, as: UTF8.self) + "\n"
                 }
             }
             if let saved = try? Self.pendingCheckpoint(kind: kind, settings: effectiveSettings,
                                                         accounts: accounts, caches: caches, checkpoints: checkpoints) {
-                let summary: [String: Any] = ["id": saved.id.uuidString, "screeningRounds": saved.screening.values.reduce(0) { $0 + $1.samples.count },
-                    "completedNodes": saved.completed.count, "latencyRounds": saved.partial?.samples.count ?? 0,
-                    "downloadRounds": saved.partial?.downloadMbps?.count ?? 0, "fraction": saved.progress.fraction,
-                    "totalDownloadRounds": saved.completed.reduce(0) { $0 + ($1.downloadMbps?.count ?? 0) } + (saved.partial?.downloadMbps?.count ?? 0),
+                let summary: [String: Any] = ["id": saved.id.uuidString, "screeningRounds": saved.cursor,
+                    "completedNodes": saved.completed.count, "pendingNodes": saved.pending.count, "fraction": saved.progress.fraction,
                     "startedAt": saved.startedAt.timeIntervalSince1970]
                 if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]) {
                     text += "Checkpoint: " + String(decoding: data, as: UTF8.self) + "\n"

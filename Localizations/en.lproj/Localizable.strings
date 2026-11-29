@@ -10,7 +10,6 @@
 "%1$@ 无法完整导出为 %2$@。" = "%1$@ cannot be fully exported as %2$@.";
 "%1$@ 暂无有效缓存，正在断开 VPN，随后注册和优选" = "No valid %1$@ cache. Disconnecting VPN, then registering and optimizing.";
 "%1$@完成，VPN 保持连接" = "%1$@ complete; VPN stays connected";
-"%1$@强度：每轮最多检查 %2$@ 个候选，入围最多 %3$@ 个节点；稳定性检查 %4$@ 次，异常时最多补测到 %5$@ 次。取得 %6$@ 个合格节点即结束，自动选择其中延迟最低的节点。" = "%1$@ level: check up to %2$@ candidates per pass and shortlist up to %3$@ nodes. Check stability %4$@ times, up to %5$@ if needed. Stop after finding %6$@ qualified nodes and automatically select the one with the lowest latency.";
 "%1$@第 %2$@ 次（最多 %3$@ 次） · %4$@，达标即结束" = "%1$@ %2$@ of up to %3$@ · %4$@; stop when qualified";
 "Clash YAML 节点配置块，合并到现有配置使用。" = "Clash YAML nodes to merge into an existing configuration.";
 "Clash YAML 节点配置块，合并到现有配置使用；MASQUE 需要兼容 ProjectClash 的内核。" = "Clash YAML nodes to merge into an existing configuration. MASQUE requires a ProjectClash-compatible core.";
@@ -69,7 +68,6 @@
 "出口验证 HTTP 状态异常" = "Unexpected HTTP status during exit verification";
 "切换请求与已完成的请求不一致。" = "Switch request differs from the completed request.";
 "前台筛选禁止创建 TUN。" = "Foreground screening cannot create a TUN.";
-"只检查稳定性与 YouTube 连通，跳过下载测速" = "Check stability and YouTube access; skip download testing";
 "向 Cloudflare 创建注册" = "Registering with Cloudflare";
 "国家: %1$@　数据中心: %2$@" = "Country: %1$@　Data center: %2$@";
 "地址族" = "IP version";
@@ -128,8 +126,6 @@
 "暂停" = "Pause";
 "暂无有效节点缓存" = "No valid node cache";
 "暂时无法读取当前 WARP 出口位置。" = "Cannot read the current WARP exit location.";
-"最小下载速度" = "Minimum download speed";
-"最小下载速度应为 0.1–1000 Mbps。" = "Minimum download speed must be 0.1–1000 Mbps.";
 "未找到可用的 Wi-Fi 或蜂窝网络。" = "No Wi-Fi or cellular network is available.";
 "未找到可用端点，再尝试一次" = "No reachable endpoint; retrying once";
 "未测试" = "Not tested";
@@ -143,7 +139,6 @@
 "检查分配地址、对端公钥与设备身份" = "Checking addresses, peer public key and device identity";
 "检查注册与缓存" = "Checking registration and cache";
 "检查注册身份和节点缓存" = "Checking identity and node cache";
-"检查稳定性、YouTube 连通和下载速度" = "Check stability, YouTube access and download speed";
 "检查连接准备" = "Checking connection readiness";
 "正在准备节点" = "Preparing nodes";
 "正在切换" = "Switching";
@@ -195,8 +190,6 @@
 "目标协议或节点缓存已失效，请断开 VPN 后重新优选。" = "Target protocol or node cache expired. Disconnect VPN and optimize again.";
 "确认实际经过 WARP，保留已完成的连通与下载结果" = "Verify WARP routing and keep completed connectivity and download results";
 "秒" = "s";
-"稳定性、YouTube 连通和 %1$@ Mbps 下载" = "stability, YouTube access and %1$@ Mbps download speed";
-"稳定性与 YouTube 连通" = "stability and YouTube access";
 "稳定性检查" = "Stability check";
 "等待 VPN 连接超时。" = "Timed out waiting for VPN connection.";
 "简体中文" = "简体中文";
@@ -278,3 +271,19 @@
 "复制到剪贴板" = "Copy to Clipboard";
 "导出为文件" = "Export as File";
 "导出诊断失败" = "Couldn’t Export Diagnostics";
+"同意并继续" = "Agree and Continue";
+"最多 %1$@ 个候选，每批 %2$@ 个。每个入围节点验证 %3$@ 次，找到 %4$@ 个可用节点或达到 %5$@ 秒即结束。" = "Up to %1$@ candidates in batches of %2$@. Each shortlisted node gets %3$@ checks. Stops after %4$@ verified nodes or %5$@ seconds.";
+"已汇总 %1$@ 个 %2$@ 端点，准备分批检查" = "Preparing to check %1$@ %2$@ endpoints in batches";
+"并发握手筛选" = "Screening TLS handshakes";
+"通过候选节点建立 TLS 连接" = "Connecting to Cloudflare through each candidate";
+"验证 WARP 出口" = "Verifying WARP egress";
+"出口验证" = "egress checks";
+"按成功率、抖动和延迟排序" = "Ranking by reliability, jitter and latency";
+"本轮优选时间已到，已保存进度，可继续优选。" = "Time limit reached. Progress is saved. Tap Resume optimization to continue.";
+"没有节点通过 WARP 出口验证，注册身份已保留。" = "No node passed WARP egress verification. Your registration has been kept.";
+"正在验证节点 %1$@/%2$@ · %3$@" = "Verifying node %1$@/%2$@ · %3$@";
+"尝试的节点均未通过 WARP 连通验证。" = "None of the attempted nodes passed the WARP connection check.";
+"延迟测试完成" = "Latency test completed";
+"延迟测试 · %1$@/%2$@ · %3$@" = "Latency test · %1$@/%2$@ · %3$@";
+"无法建立 VPN 隧道。" = "Could not establish the VPN tunnel.";
+"查看和切换 VPN 连接状态" = "View and switch the VPN connection";

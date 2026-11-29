@@ -6,7 +6,7 @@ import XCTest
 
 final class TunnelSwitchTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_790_000_000)
-    private var settings: UserSettings { var s = UserSettings(); s.strength = .low; s.downloadTestEnabled = false; return s }
+    private var settings: UserSettings { var s = UserSettings().forProtocol(.wg); s.strength = .low; return s }
     private func account(_ kind: WARPProtocol = .wg) -> WARPAccount {
         var account = WARPAccount.make(kind: kind)
         account.id = "switch-test"; account.token = "mock"; account.ipv4 = "172.16.0.2"
@@ -18,8 +18,7 @@ final class TunnelSwitchTests: XCTestCase {
     private func cache(_ account: WARPAccount, settings: UserSettings? = nil) throws -> NodeCache {
         let s = (settings ?? self.settings).forProtocol(account.kind)
         let results = WARPEndpoint.fixtures(for: account.kind).prefix(2).enumerated().map { i, node in
-            ProbeResult(endpoint: node, samples: Array(repeating: Int32(200 - i * 100), count: s.strength.minimumRounds), testedAt: now,
-                downloadMbps: [], googleSuccesses: s.strength.minimumRounds / 2, qualityVersion: 3, qualityProfile: s.qualityProfile)
+            ProbeResult(endpoint: node, samples: Array(repeating: Int32(200 - i * 100), count: s.strength.minimumRounds), testedAt: now, qualityVersion: 4)
         }
         return try NodeCache(account: account, results: results, now: now, settings: s)
     }

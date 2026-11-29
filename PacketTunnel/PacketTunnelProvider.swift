@@ -111,7 +111,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func cleanup() {
-        if let runtimeState { try? runtimeStore.remove(sessionID: runtimeState.sessionID) }
+        if let runtimeState {
+            try? runtimeStore.remove(sessionID: runtimeState.sessionID)
+            VPNWidgetState.reload()
+        }
         runtimeState = nil; runningCache = nil; runningConfiguration = ""; tunOpenCount = 0; installedOuterHosts = []
         try? core?.close(); core = nil
         bridge?.stop(); bridge = nil

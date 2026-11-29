@@ -35,8 +35,8 @@ final class IPv6Tests: XCTestCase {
     func testIPv6CatalogFiltersCachedAndRegisteredIPv4ForAllProtocols() throws {
         for kind in WARPProtocol.allCases {
             var value = account(kind)
-            value.endpoints = [WARPEndpoint(host: "2606:4700:103::9", port: 443, kind: kind)] + WARPEndpoint.fixtures(for: kind)
-            let candidates = EndpointCatalog.candidates(account: value, previous: nil, family: .ipv6)
+            value.endpoints = [WARPEndpoint(host: kind == .masque ? "2606:4700:103::9" : "2606:4700:d0::9", port: kind == .masque ? 443 : 2408, kind: kind)] + WARPEndpoint.fixtures(for: kind)
+            let candidates = EndpointCatalog.candidates(account: value, family: .ipv6)
             XCTAssertEqual(candidates.first, value.endpoints.first)
             XCTAssertTrue(candidates.count >= 20)
             XCTAssertEqual(Set(candidates.map(\.id)).count, candidates.count)
@@ -48,7 +48,7 @@ final class IPv6Tests: XCTestCase {
         try CoreRuntime.setup(isExtension: false, family: .ipv6)
         for kind in WARPProtocol.allCases {
             let value = account(kind)
-            let nodes = Array(EndpointCatalog.candidates(account: value, previous: nil, family: .ipv6).prefix(2))
+            let nodes = Array(EndpointCatalog.candidates(account: value, family: .ipv6).prefix(2))
             for tunnel in [false, true] {
                 let text = try WARPConfiguration.render(endpoints: nodes, selected: nodes[0], account: value, tunnel: tunnel, family: .ipv6)
                 let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
@@ -140,6 +140,6 @@ private struct IPv6OptimizerStub: NodeOptimizing {
     func optimize(account: WARPAccount, previous: NodeCache?,
         progress: @escaping @Sendable (PreparationUpdate) async -> Void) async throws -> [ProbeResult] {
         [ProbeResult(endpoint: WARPEndpoint(host: "2606:4700:d0::1", port: 2408, kind: account.kind),
-            samples: Array(repeating: 100, count: UserSettings.Strength.medium.rounds), testedAt: Date(), downloadMbps: Array(repeating: 20, count: UserSettings.Strength.medium.downloadRounds), googleSuccesses: UserSettings.Strength.medium.rounds / 2, qualityVersion: 2)]
+            samples: Array(repeating: 100, count: UserSettings.Strength.medium.minimumRounds), testedAt: Date(), qualityVersion: 4)]
     }
 }

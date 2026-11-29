@@ -37,7 +37,7 @@ actor MockOptimizer: NodeOptimizing {
     func optimize(account: WARPAccount, previous: NodeCache?,
         progress: @escaping @Sendable (PreparationUpdate) async -> Void) async throws -> [ProbeResult] {
         calls += 1
-        return [ProbeResult(endpoint: WARPEndpoint.fixtures(for: account.kind)[0], samples: Array(repeating: 100, count: UserSettings.Strength.medium.rounds), testedAt: Date(), downloadMbps: Array(repeating: 20, count: UserSettings.Strength.medium.downloadRounds), googleSuccesses: UserSettings.Strength.medium.rounds / 2, qualityVersion: 2)]
+        return [ProbeResult(endpoint: WARPEndpoint.fixtures(for: account.kind)[0], samples: Array(repeating: 100, count: UserSettings.Strength.medium.minimumRounds), testedAt: Date(), qualityVersion: 4)]
     }
 }
 

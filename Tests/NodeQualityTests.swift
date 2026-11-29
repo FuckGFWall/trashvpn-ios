@@ -17,7 +17,7 @@ final class NodeQualityTests: XCTestCase {
     }
     func testFastButMostlyFailingNodeCannotEnterCache() throws {
         let fast = result(samples: [10, -1, -1, -1, -1], google: 0)
-        let stable = result(node: 1)
+        let stable = ProbeResult(endpoint: WARPEndpoint.fixtures[1], samples: [180, 210, 175], testedAt: now, qualityVersion: 4)
         var settings = UserSettings(); settings.strength = .low
         let cache = try NodeCache(account: account(), results: [fast, stable], now: now, settings: settings)
         XCTAssertEqual(cache.results.map(\.endpoint), [stable.endpoint])
@@ -49,39 +49,24 @@ final class NodeQualityTests: XCTestCase {
         let old = try NodeCache(account: identity, results: [ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: [10, 10, 10], testedAt: now)], now: now)
         XCTAssertFalse(old.isValid(for: identity, now: now, settings: UserSettings()))
     }
-    func testDownloadProxyIsLoopbackAuthenticatedAndDoesNotEnableTun() throws {
+    func testEachWaveHasIndependentFixedDestinationListenersAndNoVPN() throws {
         try CoreRuntime.setup(isExtension: false)
-        let proxy = try ProbeProxy.allocate(); let node = WARPEndpoint.fixtures[0]
-        let content = try WARPConfiguration.render(endpoints: [node], selected: node, account: account(), tunnel: false, probeProxy: proxy)
-        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any])
-        XCTAssertEqual(object["mixed-port"] as? Int, Int(proxy.port))
-        XCTAssertEqual(object["bind-address"] as? String, "127.0.0.1")
-        XCTAssertEqual(object["authentication"] as? [String], ["\(proxy.username):\(proxy.password)"])
-        XCTAssertEqual(object["skip-auth-prefixes"] as? [String], [])
-        XCTAssertEqual((object["tun"] as? [String: Any])?["enable"] as? Bool, false)
-        var error: NSError?
-        XCTAssertTrue(ClashCheckConfig(content, &error), error?.localizedDescription ?? "")
-    }
-
-    func testProxyCredentialsOnLegacyAndCurrentCFNetwork() {
-        let proxy = ProbeProxy(port: 50_123, username: "test-user", password: "test-password")
-        let authentication = ProbeProxyAuthentication(proxy: proxy)
-        let origin = "speed.cloudflare.com"
-        func challenge(host: String, port: Int = 50_123, failures: Int = 0) -> (URLSession.AuthChallengeDisposition, URLCredential?) {
-            let space = URLProtectionSpace(proxyHost: host, port: port, type: NSURLProtectionSpaceHTTPProxy,
-                realm: nil, authenticationMethod: NSURLAuthenticationMethodHTTPBasic)
-            return authentication.disposition(for: space, requestHost: origin, previousFailures: failures)
+        for kind in WARPProtocol.allCases {
+            var id = WARPAccount.make(kind: kind); id.id = "test"; id.token = "test"; id.ipv4 = "172.16.0.2"; id.state = .registered; id.peerPublicKey = WARPConfiguration.peerKey
+            if kind == .masque { id.peerPublicKey = WARPConfiguration.masquePeerPEM }
+            let nodes = Array(WARPEndpoint.fixtures(for: kind).prefix(2))
+            let ports = try nodes.map { _ in try ProbePort() }
+            let content = try WARPConfiguration.render(endpoints: nodes, selected: nodes[0], account: id, tunnel: false,
+                probePorts: ports.map(\.number), coarse: true)
+            let config = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any])
+            let listeners = try XCTUnwrap(config["listeners"] as? [[String: Any]])
+            XCTAssertEqual(listeners.compactMap { $0["proxy"] as? String }, nodes.map(\.name))
+            XCTAssertTrue(listeners.allSatisfy { $0["listen"] as? String == "127.0.0.1" && $0["target"] as? String == "www.cloudflare.com:443" })
+            XCTAssertEqual(Set(ports.map(\.number)).count, nodes.count)
+            XCTAssertEqual(config["rules"] as? [String], ["MATCH,REJECT"])
+            XCTAssertEqual((config["tun"] as? [String: Any])?["enable"] as? Bool, false)
+            var error: NSError?
+            XCTAssertTrue(ClashCheckConfig(content, &error), error?.localizedDescription ?? "")
         }
-        XCTAssertEqual(challenge(host: "127.0.0.1").0, .useCredential)
-        let (disposition, credential) = challenge(host: origin)
-        XCTAssertEqual(disposition, .useCredential)
-        XCTAssertEqual(credential?.user, proxy.username)
-        XCTAssertEqual(credential?.password, proxy.password)
-        XCTAssertEqual(challenge(host: origin, port: 50_124).0, .cancelAuthenticationChallenge)
-        XCTAssertEqual(challenge(host: origin, failures: 1).0, .cancelAuthenticationChallenge)
-        XCTAssertNil(challenge(host: "other.example").1)
-        let server = URLProtectionSpace(host: origin, port: 443, protocol: "https", realm: nil,
-            authenticationMethod: NSURLAuthenticationMethodHTTPBasic)
-        XCTAssertNil(authentication.disposition(for: server, requestHost: origin, previousFailures: 0).1)
     }
 }

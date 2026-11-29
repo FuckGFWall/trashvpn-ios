@@ -7,11 +7,14 @@ struct CachedNodeChoice: Equatable, Sendable {
         if let stored, stored != "auto", let endpoint = cache.results.first(where: { $0.endpoint.id == stored })?.endpoint {
             return Self(endpoint: endpoint, automatic: false)
         }
-        let fastest = cache.results.compactMap { result -> (WARPEndpoint, Int)? in
-            guard let delay = measurements[result.endpoint.id]?.latencyMS ?? result.median.map(Int.init), delay > 0 else { return nil }
-            return (result.endpoint, delay)
-        }.min { $0.1 == $1.1 ? $0.0.id < $1.0.id : $0.1 < $1.1 }?.0 ?? ProbeResult.fastest(cache.results)
-        return fastest.map { Self(endpoint: $0, automatic: true) }
+        return rankedEndpoints(in: cache, measurements: measurements).first.map { Self(endpoint: $0, automatic: true) }
+    }
+
+    static func rankedEndpoints(in cache: NodeCache, measurements: [String: NodeMeasurement]) -> [WARPEndpoint] {
+        let endpoints = cache.results.map(\.endpoint)
+        // Keep the stability ranking within each group. A recent failure only defers that node.
+        let failed = Set(measurements.filter { ($0.value.latencyMS ?? 0) < 0 }.keys)
+        return endpoints.filter { !failed.contains($0.id) } + endpoints.filter { failed.contains($0.id) }
     }
 }
 

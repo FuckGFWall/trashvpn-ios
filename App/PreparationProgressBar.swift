@@ -26,10 +26,10 @@ struct PreparationProgressBar: View {
                                 .frame(width: geometry.size.width, alignment: .leading)
                                 .mask(alignment: .leading) { Capsule().frame(width: width, height: 6) }
                         }
-                        Circle().fill(progress.fraction >= PreparationProgress.registrationMilestone ? tint : Color(.systemGray4))
-                            .overlay(Circle().stroke(Color(.secondarySystemGroupedBackground), lineWidth: 3))
-                            .frame(width: 14, height: 14)
+                        marker(reached: progress.fraction >= PreparationProgress.registrationMilestone)
                             .offset(x: geometry.size.width * PreparationProgress.registrationMilestone - 7)
+                        marker(reached: complete)
+                            .offset(x: geometry.size.width - 14)
                     }.frame(height: 14)
                 }
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: progress.fraction)
@@ -44,5 +44,11 @@ struct PreparationProgressBar: View {
         .environment(\.layoutDirection, .leftToRight)
         .accessibilityElement(children: .combine).accessibilityIdentifier("preparationProgress")
         .accessibilityValue("\(Int(progress.fraction * 100))%")
+    }
+
+    private func marker(reached: Bool) -> some View {
+        Circle().fill(reached ? tint : Color(.systemGray4))
+            .overlay(Circle().stroke(Color(.secondarySystemGroupedBackground), lineWidth: 3))
+            .frame(width: 14, height: 14)
     }
 }

@@ -1,10 +1,7 @@
 import Foundation
 
-enum NodeMeasurementKind: String, Sendable { case latency, download }
-
 struct NodeMeasurement: Codable, Equatable, Sendable {
     var latencyMS: Int?
-    var downloadMbps: Double?
 }
 
 struct NodeMeasurementStore {

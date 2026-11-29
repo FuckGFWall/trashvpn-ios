@@ -84,7 +84,10 @@ final class WARPConfigurationTests: XCTestCase {
         let legacy = try JSONDecoder().decode(WARPEndpoint.self, from: Data(#"{"host":"8.39.125.159","port":2408}"#.utf8))
         XCTAssertEqual(legacy.kind, .wg)
         XCTAssertEqual(WARPEndpoint.lookup("8.39.125.159:2408"), legacy)
-        XCTAssertEqual(Set(WARPProtocol.allCases), [.wg, .awg, .masque])
+        XCTAssertEqual(WARPProtocol.allCases, [.awg, .wg, .masque])
+        XCTAssertEqual(UserSettings().tunnelProtocol, .awg)
+        let saved = try? JSONDecoder().decode(UserSettings.self, from: Data(#"{"tunnelProtocol":"wg"}"#.utf8))
+        XCTAssertEqual(saved?.tunnelProtocol, .wg)
         XCTAssertThrowsError(try WARPConfiguration.render(endpoints: [wg, awg], selected: awg, account: account(.awg), tunnel: false))
     }
 

@@ -4,7 +4,7 @@ import XCTest
 
 final class PermanentCacheTests: XCTestCase {
     private let start = Date(timeIntervalSince1970: 1_790_000_000)
-    private var forever: UserSettings { var settings = UserSettings(); settings.cacheNeverExpires = true; return settings }
+    private var forever: UserSettings { var settings = UserSettings().forProtocol(.wg); settings.cacheNeverExpires = true; return settings }
 
     func testNeverExpirationIsPersistedWithoutNonfiniteJSONNumbers() async throws {
         let accounts = MemoryAccounts(); let caches = MemoryCaches()

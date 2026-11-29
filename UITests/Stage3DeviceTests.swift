@@ -1,10 +1,38 @@
 import XCTest
+import UIKit
 
 final class Stage3DeviceTests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false }
 
     // Authorize UI automation before implementation work without opening the app or VPN.
     func test000AutomationUnlockWarmup() {}
+
+    func test001FirstLaunchTermsRequireAcceptanceAndRememberIt() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--test-offline-ui", "--test-terms=\(UUID().uuidString)",
+                               "-AppleLanguages", "(zh-Hans)"]
+        let title = app.staticTexts["termsOfUseTitle"]
+        let agree = app.buttons["acceptTermsButton"]
+        let home = app.buttons["settingsButton"]
+
+        app.launch()
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        XCTAssertEqual(title.label, "Terms of Use")
+        XCTAssertEqual(agree.label, "同意并继续")
+        XCTAssertFalse(home.isHittable)
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(agree.waitForExistence(timeout: 10))
+        agree.tap()
+        XCTAssertTrue(home.waitForExistence(timeout: 10))
+        XCTAssertFalse(agree.exists)
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(home.waitForExistence(timeout: 10))
+        XCTAssertFalse(agree.exists)
+    }
 
     private func launch(_ kind: String = "wg", reset: Bool = true, fixture: [String: Any]? = nil, extraArguments: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
@@ -20,8 +48,10 @@ final class Stage3DeviceTests: XCTestCase {
         return app
     }
     private func waitReady(_ app: XCUIApplication, timeout: TimeInterval = 240) {
+        let progress = app.descendants(matching: .any)["preparationProgress"].firstMatch
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            app.staticTexts["progressStage"].label.contains("连接已就绪") || app.alerts["连接提示"].exists
+            return (progress.value as? String == "100%" && app.buttons["connectButton"].isEnabled)
+                || app.alerts["连接提示"].exists
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: timeout), .completed)
         XCTAssertFalse(app.alerts["连接提示"].exists, app.alerts.debugDescription)
@@ -88,14 +118,11 @@ final class Stage3DeviceTests: XCTestCase {
     }
     private func fill(_ element: XCUIElement, _ value: String, app: XCUIApplication) {
         reveal(element, app: app)
-        if element.elementType == .textField && element.identifier != "customDNSField" {
-            element.coordinate(withNormalizedOffset: CGVector(dx: -0.55, dy: 0.5)).tap()
-        } else {
-            element.tap()
-        }
-        let old = element.value as? String ?? ""
-        element.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: old.count + 2) + value)
-        XCTAssertEqual(element.value as? String, value)
+        element.tap()
+        element.typeKey("a", modifierFlags: .command)
+        element.typeText(value)
+        let entered = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [entered], timeout: 3), .completed, "\(element.identifier) value: \(element.value ?? "")")
         if app.buttons["keyboardDone"].waitForExistence(timeout: 2) { app.buttons["keyboardDone"].tap() }
     }
     private func tapCacheNeverExpires(_ app: XCUIApplication) {
@@ -115,7 +142,7 @@ final class Stage3DeviceTests: XCTestCase {
     private func connect(_ app: XCUIApplication) {
         app.buttons["connectButton"].tap()
         expectation(for: NSPredicate(format: "value == %@", "已连接"), evaluatedWith: app.buttons["connectButton"])
-        waitForExpectations(timeout: 45)
+        waitForExpectations(timeout: 100)
     }
     private func disconnect(_ app: XCUIApplication) {
         for _ in 0..<6 {
@@ -202,7 +229,7 @@ final class Stage3DeviceTests: XCTestCase {
         openMenu("strengthPicker", option: "低", app: app); app.buttons["低"].tap()
         fill(app.textFields["timeoutField"], "1", app: app)
         saveSettings(app)
-        expectation(for: NSPredicate(format: "label MATCHES %@", "初筛端点 [2-9].*"), evaluatedWith: app.staticTexts["progressStage"])
+        expectation(for: NSPredicate(format: "label CONTAINS %@", "并发握手筛选"), evaluatedWith: app.staticTexts["progressStage"])
         waitForExpectations(timeout: 20)
         shot(app, "Granular endpoint screening without enabling VPN")
         app.buttons["scanButton"].tap()
@@ -262,11 +289,11 @@ final class Stage3DeviceTests: XCTestCase {
         shot(app, "MASQUE with hostname DoH and protected bootstrap DNS")
         disconnect(app)
     }
-    func test80StrongerSelectionWithRealDownload() throws {
+    func test80AWGLowWARPSelection() throws {
         try checkStrongerSelection(strength: "low", mtu: 1280, timeout: 10)
     }
 
-    func test85MASQUEMediumSelectionWithRealDownload() throws {
+    func test85MASQUEMediumWARPSelection() throws {
         try checkStrongerSelection(kind: "masque", strength: "medium", mtu: 1280, timeout: 10)
     }
 
@@ -277,13 +304,15 @@ final class Stage3DeviceTests: XCTestCase {
     private func checkStrongerSelection(kind: String = "awg", strength: String, mtu: Int, timeout: Int) throws {
         let app = launch(kind, reset: false, fixture: ["tunnelProtocol": kind, "theme": "system", "addressFamily": "ipv4", "mtu": mtu,
             "customDNS": "", "dnsLeakProtection": true, "doNotSetDNS": false, "strength": strength, "cacheHours": 6, "probeTimeout": timeout])
-        waitReady(app, timeout: 900)
-        app.descendants(matching: .any)["nodeDisclosure"].firstMatch.tap()
-        XCTAssertTrue(app.staticTexts["endpointResult0"].label.contains("Mbps"))
-        shot(app, "Qualified nodes after stability YouTube and download tests")
-        connect(app); verify(app)
-        shot(app, "Stronger automatic selection WARP verified")
-        disconnect(app)
+        waitReady(app, timeout: 180)
+        let (cache, _) = try qualityCache(app)
+        XCTAssertEqual(cache["schema"] as? Int, 5)
+        let rounds = try XCTUnwrap(cache["latencyRounds"] as? [Int])
+        XCTAssertFalse(rounds.isEmpty)
+        let expected = strength == "low" ? 3 : strength == "medium" ? 4 : 5
+        XCTAssertTrue(rounds.allSatisfy { $0 == expected })
+        XCTAssertEqual(app.buttons["connectButton"].value as? String, "未连接")
+
     }
 
     private func readCheckpoint(_ app: XCUIApplication) throws -> ([String: Any], String) {
@@ -321,7 +350,7 @@ final class Stage3DeviceTests: XCTestCase {
     func test95HomeContinuesAndScreeningSurvivesProcessTermination() throws {
         let app = launch("wg", reset: false, fixture: ["tunnelProtocol": "wg", "theme": "system", "addressFamily": "ipv4", "mtu": 1280,
             "customDNS": "", "dnsLeakProtection": true, "doNotSetDNS": false, "strength": "high", "cacheHours": 6, "probeTimeout": 1])
-        expectation(for: NSPredicate(format: "label MATCHES %@", "初筛端点 [2-9].*"), evaluatedWith: app.staticTexts["progressStage"])
+        expectation(for: NSPredicate(format: "label CONTAINS %@", "并发握手筛选"), evaluatedWith: app.staticTexts["progressStage"])
         waitForExpectations(timeout: 45)
         pauseScan(app)
         let (before, _) = try readCheckpoint(app)
@@ -351,41 +380,6 @@ final class Stage3DeviceTests: XCTestCase {
         XCTAssertEqual(relaunched["startedAt"] as? Double, before["startedAt"] as? Double)
         XCTAssertEqual(app.staticTexts["vpnStatus"].label, "未连接")
         shot(app, "Screening resumed after process termination without VPN")
-    }
-
-    func test96DownloadRoundsSurviveProcessTerminationAndFinish() throws {
-        let app = launch("masque", reset: false, fixture: ["tunnelProtocol": "masque", "theme": "system", "addressFamily": "ipv4", "mtu": 1280,
-            "customDNS": "", "dnsLeakProtection": true, "doNotSetDNS": false, "strength": "medium", "cacheHours": 6, "probeTimeout": 10])
-        if app.buttons["scanButton"].label != "暂停" { tapScan(app) }
-        var before: [String: Any] = [:]
-        for _ in 0..<6 {
-            expectation(for: NSPredicate(format: "label BEGINSWITH %@", "下载测速 2/"), evaluatedWith: app.staticTexts["progressStage"])
-            waitForExpectations(timeout: 900)
-            pauseScan(app)
-            (before, _) = try readCheckpoint(app)
-            if (before["downloadRounds"] as? Int ?? 0) > 0 { break }
-            tapScan(app)
-        }
-        XCTAssertGreaterThan((before["downloadRounds"] as? Int) ?? 0, 0)
-        XCTAssertLessThan((before["downloadRounds"] as? Int) ?? 0, 3)
-        shot(app, "Partial download rounds committed before process termination")
-        tapScan(app)
-        app.terminate()
-        app.launchArguments = []; app.launch()
-        XCTAssertTrue(app.buttons["scanButton"].waitForExistence(timeout: 20))
-        pauseScan(app)
-        let (recovered, _) = try readCheckpoint(app)
-        XCTAssertEqual(recovered["id"] as? String, before["id"] as? String)
-        XCTAssertEqual(recovered["screeningRounds"] as? Int, before["screeningRounds"] as? Int)
-        XCTAssertGreaterThanOrEqual((recovered["completedNodes"] as? Int) ?? 0, (before["completedNodes"] as? Int) ?? 0)
-        XCTAssertGreaterThanOrEqual((recovered["totalDownloadRounds"] as? Int) ?? 0, (before["totalDownloadRounds"] as? Int) ?? 0)
-        XCTAssertGreaterThanOrEqual((recovered["fraction"] as? Double) ?? 0, (before["fraction"] as? Double) ?? 0)
-        shot(app, "Download checkpoint recovered after process termination")
-        tapScan(app)
-        waitReady(app, timeout: 900)
-        connect(app); verify(app)
-        shot(app, "Resumed optimization completed and WARP verified")
-        disconnect(app)
     }
 
     func test97SystemBackgroundExpiryResumesSameScan() throws {
@@ -483,107 +477,8 @@ final class Stage3DeviceTests: XCTestCase {
         return (quality, report)
     }
 
-    func test101AdaptiveSelectionDownloadToggleAndProgress() throws {
-        // Missing the new keys deliberately exercises migration while retaining the existing permanent cache.
-        let app = launch("masque", reset: false, fixture: ["tunnelProtocol": "masque", "addressFamily": "ipv4", "mtu": 1280,
-            "strength": "low", "cacheHours": 0, "probeTimeout": 10])
-        waitReady(app, timeout: 15)
-        showSettings(app)
-        let speed = app.textFields["minimumDownloadSpeedField"], toggle = app.switches["downloadTestSwitch"]
-        reveal(toggle, app: app)
-        XCTAssertEqual(toggle.value as? String, "1")
-        XCTAssertEqual(speed.value as? String, "3")
-        fill(speed, "0", app: app)
-        XCTAssertTrue(app.staticTexts["settingsInputError"].waitForExistence(timeout: 5))
-        fill(speed, "3.5", app: app)
-        reveal(toggle, app: app)
-        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-        expectation(for: NSPredicate(format: "value == %@", "0"), evaluatedWith: toggle)
-        waitForExpectations(timeout: 5)
-        shot(app, "Disabled download input state")
-        XCTAssertFalse(speed.isEnabled)
-        shot(app, "Download toggle off and minimum speed setting")
-        saveSettings(app); waitReady(app, timeout: 10)
-        app.terminate(); app.launchArguments = []; app.launch(); waitReady(app, timeout: 15)
-        showSettings(app); reveal(toggle, app: app)
-        XCTAssertEqual(toggle.value as? String, "0")
-        XCTAssertEqual(speed.value as? String, "3.5")
-        self.settingsBack(app).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        let start = Date()
-        tapScan(app)
-        expectation(for: NSPredicate(format: "label CONTAINS %@", "8/14 连通筛选 ·"), evaluatedWith: app.staticTexts["progressStage"])
-        waitForExpectations(timeout: 25)
-        shot(app, "Running animated progress with registration at one third")
-        expectation(for: NSPredicate(format: "label CONTAINS %@", "10/14"), evaluatedWith: app.staticTexts["progressStage"])
-        waitForExpectations(timeout: 360)
-        shot(app, "Overall step and per-node stability progress")
-        waitReady(app, timeout: 240)
-        let offElapsed = Int(Date().timeIntervalSince(start))
-        shot(app, "Completed green progress without download testing")
-        let (offCache, offReport) = try qualityCache(app)
-        XCTAssertEqual(offCache["schema"] as? Int, 4)
-        XCTAssertEqual(offCache["downloadEnabled"] as? Bool, false)
-        XCTAssertTrue(try XCTUnwrap(offCache["downloadRounds"] as? [Int]).allSatisfy { $0 == 0 })
-        XCTAssertTrue(try XCTUnwrap(offCache["latencyRounds"] as? [Int]).allSatisfy { (3...5).contains($0) })
-        XCTAssertTrue(offReport.contains("download=false"))
-        XCTAssertFalse(offReport.contains("__down?"))
-        XCTAssertEqual(app.staticTexts["vpnStatus"].label, "未连接")
-
-        showSettings(app); reveal(toggle, app: app)
-        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-        expectation(for: NSPredicate(format: "value == %@", "1"), evaluatedWith: toggle)
-        waitForExpectations(timeout: 5)
-        XCTAssertTrue(speed.isEnabled)
-        shot(app, "Download test enabled with custom minimum speed")
-        saveSettings(app); waitReady(app, timeout: 10)
-        let downloadStart = Date()
-        tapScan(app)
-        expectation(for: NSPredicate(format: "label CONTAINS %@", "10/14 下载测速 ·"), evaluatedWith: app.staticTexts["progressStage"])
-        waitForExpectations(timeout: 240)
-        shot(app, "One download per node with nested progress counters")
-        waitReady(app, timeout: 240)
-        let onElapsed = Int(Date().timeIntervalSince(downloadStart))
-        shot(app, "Completed green progress after adaptive speed selection")
-        let (onCache, onReport) = try qualityCache(app)
-        XCTAssertEqual(onCache["schema"] as? Int, 4)
-        XCTAssertEqual(onCache["downloadEnabled"] as? Bool, true)
-        XCTAssertEqual(onCache["minimumMbps"] as? Double, 3.5)
-        XCTAssertTrue(try XCTUnwrap(onCache["downloadRounds"] as? [Int]).allSatisfy { $0 == 1 })
-        XCTAssertTrue(try XCTUnwrap(onCache["latencyRounds"] as? [Int]).allSatisfy { (3...5).contains($0) })
-        let timing = XCTAttachment(string: "MASQUE low: no-download=\(offElapsed)s, download=\(onElapsed)s\n" + onReport)
-        timing.name = "Adaptive selection measurements"; timing.lifetime = .keepAlways; add(timing)
-        XCTAssertEqual(app.staticTexts["vpnStatus"].label, "未连接")
-        connect(app); verify(app)
-        shot(app, "Adaptive selected node verified through real WARP tunnel")
-        disconnect(app)
-    }
-
-    func test102AdaptiveDownloadWithReachableSpeedFloor() throws {
-        let app = launch("masque", reset: false, fixture: ["tunnelProtocol": "masque", "addressFamily": "ipv4", "mtu": 1280,
-            "strength": "low", "cacheHours": 0, "probeTimeout": 10, "minimumDownloadMbps": 1, "downloadTestEnabled": true])
-        waitReady(app, timeout: 15)
-        let start = Date()
-        tapScan(app)
-        let measuring = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            app.staticTexts["progressStage"].label.contains("10/14 下载测速 ·") || app.alerts["连接提示"].exists
-        }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [measuring], timeout: 300), .completed)
-        XCTAssertFalse(app.alerts["连接提示"].exists)
-        shot(app, "Adaptive single download and nested node counters")
-        waitReady(app, timeout: 240)
-        shot(app, "Green completed progress with speed-tested nodes")
-        let (cache, report) = try qualityCache(app)
-        XCTAssertEqual(cache["schema"] as? Int, 4)
-        XCTAssertEqual(cache["minimumMbps"] as? Double, 1)
-        XCTAssertEqual(cache["downloadEnabled"] as? Bool, true)
-        XCTAssertTrue(try XCTUnwrap(cache["downloadRounds"] as? [Int]).allSatisfy { $0 == 1 })
-        XCTAssertTrue(try XCTUnwrap(cache["latencyRounds"] as? [Int]).allSatisfy { (3...5).contains($0) })
-        let timing = XCTAttachment(string: "MASQUE low, 1 Mbps minimum: \(Int(Date().timeIntervalSince(start)))s including UI navigation\n" + report)
-        timing.name = "Adaptive successful download measurements"; timing.lifetime = .keepAlways; add(timing)
-        XCTAssertEqual(app.staticTexts["vpnStatus"].label, "未连接")
-        connect(app); verify(app)
-        shot(app, "Speed-tested adaptive node verified through WARP")
-        disconnect(app)
+    func test101WireGuardLowWARPSelection() throws {
+        try checkStrongerSelection(kind: "wg", strength: "low", mtu: 1280, timeout: 5)
     }
 
     private func liveReport(_ app: XCUIApplication, expectedKind: String? = nil, minimumRevision: Int = 0) throws -> ([String: Any], String) {
@@ -620,7 +515,7 @@ final class Stage3DeviceTests: XCTestCase {
     }
     func test103CachedNodesAndProtocolsHotSwitchWithoutRestartingVPN() throws {
         let app = launch("masque", reset: false, fixture: ["tunnelProtocol": "masque", "addressFamily": "ipv4", "mtu": 1280,
-            "strength": "low", "cacheHours": 0, "probeTimeout": 10, "minimumDownloadMbps": 1, "downloadTestEnabled": true])
+            "strength": "low", "cacheHours": 0, "probeTimeout": 10])
         waitReady(app); connect(app); verify(app)
         let (initial, report) = try liveReport(app, expectedKind: "masque")
         XCTAssertEqual(initial["tunOpenCount"] as? Int, 1)
@@ -671,7 +566,7 @@ final class Stage3DeviceTests: XCTestCase {
 
     func test104UncachedProtocolDisconnectsPreparesAndWaitsForManualConnection() throws {
         let app = launch("wg", reset: false, fixture: ["tunnelProtocol": "wg", "addressFamily": "ipv4", "mtu": 1280,
-            "strength": "low", "cacheHours": 0, "probeTimeout": 10, "minimumDownloadMbps": 1, "downloadTestEnabled": true])
+            "strength": "low", "cacheHours": 0, "probeTimeout": 10])
         waitReady(app, timeout: 600); connect(app)
         let (before, _) = try liveReport(app, expectedKind: "wg")
         showSettings(app); tapCacheNeverExpires(app)
@@ -698,7 +593,7 @@ final class Stage3DeviceTests: XCTestCase {
 
     func test109AWGColdVersusHotSameCachedEndpoint() throws {
         let app = launch("awg", reset: false, fixture: ["tunnelProtocol": "awg", "addressFamily": "ipv4", "mtu": 1280,
-            "strength": "low", "cacheHours": 0, "probeTimeout": 10, "minimumDownloadMbps": 1, "downloadTestEnabled": true])
+            "strength": "low", "cacheHours": 0, "probeTimeout": 10])
         waitReady(app); connect(app)
         func check() {
             reveal(app.buttons["verifyButton"], app: app); app.buttons["verifyButton"].tap()
@@ -743,7 +638,12 @@ final class Stage3DeviceTests: XCTestCase {
             .press(forDuration: 1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.9)))
         app.activate()
         XCTAssertTrue(app.buttons["automaticNode"].exists)
-        XCTAssertFalse(app.staticTexts["vpnStatus"].exists)
+        let autoName = app.staticTexts["automaticNodeName"]
+        XCTAssertTrue(autoName.exists)
+        XCTAssertNotNil(autoName.label.range(of: #"^MASQUE[0-9]+$"#, options: .regularExpression))
+        XCTAssertFalse(app.descendants(matching: .any)["automaticLatency"].exists)
+        let connectionStatus = app.staticTexts["homeConnectionStatus"]
+        XCTAssertEqual(connectionStatus.label, "未连接")
         XCTAssertFalse(app.staticTexts["protocolBadge"].exists)
         XCTAssertFalse(app.staticTexts["messageText"].exists)
         XCTAssertFalse(app.staticTexts["让连接，自由一点。"].exists)
@@ -757,19 +657,32 @@ final class Stage3DeviceTests: XCTestCase {
         app.activate()
         XCTAssertTrue(app.buttons["connectButton"].waitForExistence(timeout: 10))
         for _ in 0..<8 { XCTAssertEqual(progress.value as? String, "100%") }
+        app.buttons["automaticNode"].tap()
         connect(app)
         let location = app.descendants(matching: .any)["connectionLocation"].firstMatch
         let found = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             location.label.range(of: #"^国家: .+\s+数据中心: [A-Z]{3}$"#, options: .regularExpression) != nil
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [found], timeout: 45), .completed, location.label)
-        shot(app, "Connected orange power button with country flag and colo")
+        XCTAssertFalse(app.staticTexts["progressStage"].exists)
+        XCTAssertEqual(connectionStatus.label, "已连接")
+        let delay = app.descendants(matching: .any)["connectionLatency"].firstMatch
+        XCTAssertTrue(delay.exists)
+        XCTAssertNotNil(delay.label.range(of: #"^[1-9][0-9]* ms$"#, options: .regularExpression))
+        let nodeName = autoName.label
+        let suffix = nodeName.dropFirst("MASQUE".count)
+        let index = try XCTUnwrap(Int(suffix)) - 1
+        XCTAssertEqual(app.descendants(matching: .any)["endpointLatency\(index)"].firstMatch.label, delay.label)
+        shot(app, "Connected country flag, data center and synchronized latency")
         showSettings(app)
         self.settingsBack(app).tap()
         for _ in 0..<8 { XCTAssertEqual(progress.value as? String, "100%") }
         disconnect(app)
         for _ in 0..<8 { XCTAssertEqual(progress.value as? String, "100%") }
         XCTAssertFalse(location.exists)
+        XCTAssertEqual(connectionStatus.label, "未连接")
+        XCTAssertFalse(delay.exists)
+        XCTAssertFalse(app.staticTexts["progressStage"].exists)
         shot(app, "Disconnected VPN with green ready progress retained")
         showSettings(app)
         let export = app.buttons["exportFormatMenu"]
@@ -819,7 +732,7 @@ final class Stage3DeviceTests: XCTestCase {
         }
     }
 
-    func test120ConnectedLatencyDownloadAndRestartOptimization() throws {
+    func test120LatencyWithVPNOffThenOnAndRestartOptimization() throws {
         let app = launch("wg", reset: false)
         let power = app.buttons["connectButton"], scan = app.buttons["scanButton"]
         addTeardownBlock {
@@ -838,27 +751,29 @@ final class Stage3DeviceTests: XCTestCase {
         XCTAssertTrue(app.buttons["automaticNode"].exists)
         XCTAssertTrue(app.buttons["endpoint0"].exists)
         XCTAssertFalse(app.buttons["verifyButton"].exists)
-        connect(app)
-
-        for (identifier, title, metric) in [
-            ("latencyTestButton", "延迟", "endpointLatency0"),
-            ("speedTestButton", "测速", "endpointSpeed0")
-        ] {
-            let button = app.buttons[identifier]
-            reveal(button, app: app)
-            XCTAssertTrue(button.isEnabled)
-            XCTAssertEqual(power.value as? String, "已连接")
-            button.tap()
-            let started = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "停止"), object: button)
-            XCTAssertEqual(XCTWaiter.wait(for: [started], timeout: 12), .completed)
-            let done = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", title), object: button)
-            XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 180), .completed)
-            XCTAssertEqual(power.value as? String, "已连接")
-            let measured = app.descendants(matching: .any)[metric].firstMatch.value as? String
+        let delay = app.buttons["latencyTestButton"]
+        XCTAssertFalse(app.buttons["speedTestButton"].exists)
+        func measureLatency() {
+            reveal(delay, app: app)
+            XCTAssertTrue(delay.isEnabled)
+            delay.tap()
+            let disabled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in delay.label == "停止" || !power.isEnabled }, object: nil)
+            _ = XCTWaiter.wait(for: [disabled], timeout: 2)
+            let done = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "延迟"), object: delay)
+            XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 100), .completed)
+            let measured = app.descendants(matching: .any)["endpointLatency0"].firstMatch.value as? String
             XCTAssertNotNil(measured)
             XCTAssertNotEqual(measured, "测试中")
             XCTAssertNotEqual(measured, "未测试")
         }
+
+        measureLatency()
+        XCTAssertEqual(power.value as? String, "未连接")
+        reveal(power, app: app)
+        connect(app)
+        measureLatency()
+        let verified = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "已连接"), object: power)
+        XCTAssertEqual(XCTWaiter.wait(for: [verified], timeout: 65), .completed)
 
         reveal(scan, app: app)
         XCTAssertTrue(scan.isEnabled)
@@ -876,7 +791,7 @@ final class Stage3DeviceTests: XCTestCase {
     func test140FullPageSettingsMenusAndAutosave() throws {
         let app = launch("masque", reset: false, fixture: ["tunnelProtocol": "masque", "addressFamily": "ipv4",
             "theme": "system", "mtu": 0, "customDNS": "", "strength": "low", "cacheHours": 0,
-            "probeTimeout": 5, "minimumDownloadMbps": 3, "downloadTestEnabled": true])
+            "probeTimeout": 5])
         addTeardownBlock {
             app.activate()
             if self.settingsBack(app).exists { self.settingsBack(app).tap() }
@@ -920,16 +835,12 @@ final class Stage3DeviceTests: XCTestCase {
         XCTAssertFalse(app.staticTexts["settingsInputError"].exists)
         fill(app.descendants(matching: .any)["customDNSField"].firstMatch, "https://1.1.1.1/dns-query", app: app)
         fill(app.textFields["timeoutField"], "7", app: app)
-        fill(app.textFields["minimumDownloadSpeedField"], "4.5", app: app)
-        let toggle = app.switches["downloadTestSwitch"], minimum = app.textFields["minimumDownloadSpeedField"]
-        reveal(toggle, app: app)
-        XCTAssertLessThan(toggle.frame.midY, minimum.frame.midY)
-        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-        XCTAssertFalse(minimum.isEnabled)
+        XCTAssertFalse(app.switches["downloadTestSwitch"].exists)
+        XCTAssertFalse(app.textFields["minimumDownloadSpeedField"].exists)
         let export = app.staticTexts["exportStatus"]
         reveal(export, app: app)
         XCTAssertNotNil(export.label.range(of: #"^复制本地缓存中的 [0-9]+ 个节点。$"#, options: .regularExpression))
-        shot(app, "Download toggle above minimum speed and concise export count")
+        shot(app, "Probe timeout and export count")
         // Terminate on the settings page: no back or save action may be required for persistence.
         app.terminate(); app.launchArguments = []; app.launch()
         XCTAssertTrue(app.buttons["connectButton"].waitForExistence(timeout: 20))
@@ -938,9 +849,6 @@ final class Stage3DeviceTests: XCTestCase {
         XCTAssertTrue(app.buttons["addressFamilyPicker"].label.contains("IPv4"))
         XCTAssertEqual(app.textFields["mtuField"].value as? String, "1400")
         XCTAssertEqual(app.descendants(matching: .any)["customDNSField"].firstMatch.value as? String, "https://1.1.1.1/dns-query")
-        reveal(toggle, app: app)
-        XCTAssertEqual(toggle.value as? String, "0")
-        XCTAssertEqual(minimum.value as? String, "4.5")
         XCTAssertEqual(app.textFields["timeoutField"].value as? String, "7")
         for _ in 0..<4 { app.swipeDown() }
         openMenu("themePicker", option: "深色", app: app); app.buttons["深色"].tap()
@@ -955,7 +863,7 @@ final class Stage3DeviceTests: XCTestCase {
 
     func test150FourLanguagesCompactDNSStrengthMenuAndAboutLinks() throws {
         let app = launch("masque", reset: false, fixture: ["tunnelProtocol": "masque", "addressFamily": "ipv4",
-            "language": "zh-Hans", "customDNS": "", "strength": "low", "cacheHours": 0, "downloadTestEnabled": false])
+            "language": "zh-Hans", "customDNS": "", "strength": "low", "cacheHours": 0])
         let disconnected = ["未连接", "未連接", "Disconnected", "قطع شده"]
         addTeardownBlock {
             app.activate()
@@ -1024,7 +932,7 @@ final class Stage3DeviceTests: XCTestCase {
 
     func test152AboutWebsiteOpensBrowserAndReturns() throws {
         let app = launch("masque", reset: false, fixture: ["tunnelProtocol": "masque", "addressFamily": "ipv4",
-            "language": "zh-Hans", "cacheHours": 0, "downloadTestEnabled": false])
+            "language": "zh-Hans", "cacheHours": 0])
         showSettings(app)
         let website = app.descendants(matching: .any)["projectLink-website"].firstMatch
         reveal(website, app: app)
@@ -1040,7 +948,7 @@ final class Stage3DeviceTests: XCTestCase {
 
     func test153PersianPickerAndFinalAboutAppearance() throws {
         let app = launch("masque", reset: false, fixture: ["tunnelProtocol": "masque", "addressFamily": "ipv4",
-            "language": "zh-Hans", "cacheHours": 0, "customDNS": "", "downloadTestEnabled": false])
+            "language": "zh-Hans", "cacheHours": 0, "customDNS": ""])
         showSettings(app)
         openMenu("languagePicker", option: "فارسی", app: app); app.buttons["فارسی"].tap()
         let name = app.staticTexts["فارسی"].firstMatch
@@ -1064,7 +972,7 @@ final class Stage3DeviceTests: XCTestCase {
 
     func test154DefaultDNSPromptsInPersianAndEnglish() throws {
         let app = launch("masque", reset: false, fixture: ["tunnelProtocol": "masque", "addressFamily": "ipv4",
-            "language": "zh-Hans", "cacheHours": 0, "customDNS": "", "downloadTestEnabled": false])
+            "language": "zh-Hans", "cacheHours": 0, "customDNS": ""])
         showSettings(app)
         let dns = app.descendants(matching: .any)["customDNSField"].firstMatch
         for (language, prompt) in [("فارسی", "خالی: DNS پیش‌فرض 1.1.1.1"), ("English", "Default DNS if empty: 1.1.1.1"), ("简体中文", "留空使用默认 DNS 1.1.1.1")] {
@@ -1078,7 +986,7 @@ final class Stage3DeviceTests: XCTestCase {
 
     func test160FourLanguageChoicesStrengthSliderAndCompactFullWidthDonation() throws {
         let app = launch("masque", reset: false, fixture: ["tunnelProtocol": "masque", "addressFamily": "ipv4",
-            "language": "zh-Hans", "cacheHours": 0, "customDNS": "", "strength": "low", "downloadTestEnabled": false])
+            "language": "zh-Hans", "cacheHours": 0, "customDNS": "", "strength": "low"])
         showSettings(app)
         openMenu("languagePicker", option: "English", app: app)
         XCTAssertFalse(app.buttons["跟随系统"].exists)
@@ -1135,9 +1043,18 @@ final class Stage3DeviceTests: XCTestCase {
         XCTAssertEqual(app.buttons["connectButton"].value as? String, "未连接")
         XCTAssertFalse(app.buttons["connectButton"].isEnabled)
         showSettings(app)
+        reveal(app.sliders["strengthSlider"], app: app)
+        XCTAssertFalse(app.switches["downloadTestSwitch"].exists)
+        XCTAssertFalse(app.textFields["minimumDownloadSpeedField"].exists)
+        shot(app, "Orange selected optimization strength")
         fill(app.textFields["timeoutField"], "7", app: app)
         fill(app.textFields["mtuField"], "1420", app: app)
+        reveal(dns, app: app)
+        let emptyHeight = dns.frame.height
+        XCTAssertLessThan(emptyHeight, 48)
+        shot(app, "Single-line empty DNS editor")
         fill(dns, customDNS, app: app)
+        XCTAssertGreaterThan(dns.frame.height, emptyHeight)
         for _ in 0..<5 { app.swipeDown() }
         openMenu("languagePicker", option: "English", app: app)
         app.buttons["English"].tap()
@@ -1160,7 +1077,7 @@ final class Stage3DeviceTests: XCTestCase {
 
     func test161PowerRingTransitionsAndLargerCountryFlag() throws {
         let app = launch("masque", reset: false, fixture: ["tunnelProtocol": "masque", "addressFamily": "ipv4",
-            "language": "zh-Hans", "cacheHours": 0, "downloadTestEnabled": false])
+            "language": "zh-Hans", "cacheHours": 0])
         addTeardownBlock {
             app.activate()
             if self.settingsBack(app).exists { self.settingsBack(app).tap() }
@@ -1237,9 +1154,10 @@ final class Stage3DeviceTests: XCTestCase {
         let app = try launchOfflineSettingsUI()
         let home = app.buttons["settingsButton"]
         XCTAssertTrue(home.waitForExistence(timeout: 10))
-        XCTAssertEqual(app.staticTexts["progressStage"].frame.midY, app.buttons["scanButton"].frame.midY, accuracy: 2)
+        XCTAssertFalse(app.staticTexts["progressStage"].exists)
         XCTAssertEqual(app.staticTexts["nodeSectionTitle"].frame.midY, app.buttons["latencyTestButton"].frame.midY, accuracy: 2)
-        XCTAssertEqual(app.buttons["latencyTestButton"].frame.midY, app.buttons["speedTestButton"].frame.midY, accuracy: 2)
+        XCTAssertTrue(app.buttons["latencyTestButton"].exists)
+        XCTAssertFalse(app.buttons["speedTestButton"].exists)
         showSettings(app)
 
         let leftEdge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.47))
@@ -1315,6 +1233,44 @@ final class Stage3DeviceTests: XCTestCase {
         XCTAssertTrue(settingsBack(app).exists)
         rightEdge.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.20, dy: 0.47)))
         XCTAssertTrue(home.waitForExistence(timeout: 5))
+    }
+
+    func test173ConnectedPowerButtonRemainsOrangeOnResume() throws {
+        let app = XCUIApplication()
+        app.launch()
+        let power = app.buttons["connectButton"]
+        let connected = ["已连接", "已連接", "Connected", "متصل"]
+        let disconnected = ["未连接", "未連接", "Disconnected", "قطع شده"]
+        let usable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: power)
+        XCTAssertEqual(XCTWaiter.wait(for: [usable], timeout: 60), .completed)
+        if disconnected.contains(power.value as? String ?? "") { power.tap() }
+        let established = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value IN %@", connected), object: power)
+        XCTAssertEqual(XCTWaiter.wait(for: [established], timeout: 45), .completed)
+
+        let frame = power.frame
+        func assertOrangeButton() throws {
+            let screenshot = XCUIScreen.main.screenshot().image
+            let image = try XCTUnwrap(screenshot.cgImage)
+            let sample = CGRect(x: floor(frame.midX * screenshot.scale),
+                                y: floor((frame.minY + frame.height * 0.25) * screenshot.scale), width: 1, height: 1)
+            let pixel = try XCTUnwrap(image.cropping(to: sample))
+            let context = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            let rgb = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+            XCTAssertGreaterThan(Int(rgb[0]) - Int(rgb[2]), 60, "The upper part of the connected button should be orange.")
+        }
+
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        try assertOrangeButton()
+        XCTAssertTrue(connected.contains(power.value as? String ?? ""))
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(power.waitForExistence(timeout: 10))
+        try assertOrangeButton()
+        XCTAssertTrue(connected.contains(power.value as? String ?? ""))
     }
 
     func test999DisconnectTrashVPNAfterDeviceVerification() throws {

@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 enum WARPProtocol: String, CaseIterable, Codable, Identifiable, Sendable {
-    case wg, awg, masque
+    case awg, wg, masque
     var id: String { rawValue }
     var label: String { rawValue.uppercased() }
     var detail: String {
@@ -64,10 +64,9 @@ struct WARPEndpoint: Identifiable, Codable, Equatable, Sendable {
 }
 
 enum WARPConfiguration {
-    static let group = "group.com.leo.TrashVPN"
+    static let group = VPNWidgetState.group
     static let providerID = "com.leo.TrashVPN.PacketTunnel"
     static let testURL = "https://cp.cloudflare.com/generate_204"
-    static let literalTraceURL = "https://1.1.1.1/cdn-cgi/trace"
     static let peerKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
     static let masquePeerPEM = """
     -----BEGIN PUBLIC KEY-----
@@ -128,7 +127,7 @@ enum WARPConfiguration {
     }
 
     static func render(endpoints: [WARPEndpoint], selected: WARPEndpoint, account: WARPAccount, tunnel: Bool,
-        family: IPAddressFamily = .ipv4, settings: UserSettings? = nil, controller: ProbeController? = nil, probeProxy: ProbeProxy? = nil) throws -> String {
+        family: IPAddressFamily = .ipv4, settings: UserSettings? = nil, probePorts: [UInt16] = [], coarse: Bool = false) throws -> String {
         var configuration = try (settings ?? UserSettings()).validated(); configuration.addressFamily = family
         guard account.isRegistered, account.kind == selected.kind, !endpoints.isEmpty, endpoints.contains(selected),
               endpoints.allSatisfy({ $0.kind == selected.kind && $0.isValid && $0.family == family }) else {
@@ -143,15 +142,15 @@ enum WARPConfiguration {
         let servers = custom.isEmpty ? ["1.1.1.1"] : custom
         let protectedDNS = configuration.doNotSetDNS || configuration.dnsLeakProtection
         let routed: (String) -> String = { protectedDNS ? $0 + "#" + selected.name : $0 }
-        let proxies = try proxyDefinitions(endpoints: endpoints, account: account, family: family, mtu: configuration.effectiveMTU)
+        var proxies = try proxyDefinitions(endpoints: endpoints, account: account, family: family, mtu: configuration.effectiveMTU)
         var config: [String: Any] = [
             "mode": "rule", "log-level": "debug", "ipv6": ipv6,
-            "allow-lan": false, "bind-address": "127.0.0.1", "mixed-port": probeProxy.map { Int($0.port) } ?? 0, "socks-port": 0, "port": 0,
-            "authentication": probeProxy.map { ["\($0.username):\($0.password)"] } ?? [], "skip-auth-prefixes": [],
+            "allow-lan": false, "bind-address": "127.0.0.1", "mixed-port": 0, "socks-port": 0, "port": 0,
+            "authentication": [], "skip-auth-prefixes": [],
             // The SDK starts its Unix API in application mode only when a controller is configured.
             // Port 0 allocates a short-lived loopback port; the Unix API stays inside the app sandbox.
-            "external-controller": tunnel ? "" : controller?.address ?? "127.0.0.1:0",
-            "secret": controller?.secret ?? UUID().uuidString,
+            "external-controller": tunnel ? "" : "127.0.0.1:0",
+            "secret": UUID().uuidString,
             "find-process-mode": "off", "geo-auto-update": false,
             "profile": ["store-selected": false, "store-fake-ip": false],
             "dns": ["enable": true, "ipv6": ipv6, "enhanced-mode": configuration.doNotSetDNS ? "redir-host" : "fake-ip",
@@ -166,9 +165,25 @@ enum WARPConfiguration {
                     "dns-hijack": configuration.doNotSetDNS ? [] : ["any:53"]],
             "proxies": proxies, "rules": ["MATCH,\(selected.name)"]
         ]
-        // Screening needs one connectivity result, not the SDK's optional second URL-test request.
-        // Final latency is measured separately over the already warm authenticated proxy session.
-        if controller != nil { config["unified-delay"] = false }
+        if !probePorts.isEmpty {
+            guard !tunnel, probePorts.count == endpoints.count, probePorts.count <= 10,
+                  !probePorts.contains(0), Set(probePorts).count == probePorts.count else {
+                throw WARPError.message("测试配置必须使用同一种协议的有效节点。")
+            }
+            for i in proxies.indices {
+                proxies[i]["remote-dns-resolve"] = true
+                proxies[i]["dns"] = [servers.first ?? "1.1.1.1"]
+                if selected.kind == .masque {
+                    proxies[i]["handshake-timeout"] = coarse ? min(4, configuration.probeTimeout) : configuration.probeTimeout
+                }
+            }
+            config["proxies"] = proxies
+            config["listeners"] = zip(probePorts, endpoints).enumerated().map { i, pair -> [String: Any] in
+                ["name": "trace-\(i)", "type": "tunnel", "listen": "127.0.0.1", "port": Int(pair.0),
+                 "network": ["tcp"], "target": "www.cloudflare.com:443", "proxy": pair.1.name]
+            }
+            config["rules"] = ["MATCH,REJECT"]
+        }
         // YAML's JSON subset does not accept Foundation's optional escaped slash (\/).
         return String(decoding: try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)
     }

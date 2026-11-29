@@ -4,16 +4,14 @@ import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @ObservedObject var model: VPNModel
-    private enum InputField: Hashable, CaseIterable { case mtu, cacheDays, timeout, minimumSpeed, dns }
+    private enum InputField: Hashable, CaseIterable { case mtu, cacheDays, timeout, dns }
     @FocusState private var focusedField: InputField?
     @State private var previousFocusedField: InputField?
     @State private var customDNS: String
-    @ScaledMetric(relativeTo: .caption) private var legacyDNSHeight: CGFloat = 76
     @State private var inputErrors: [InputField: String] = [:]
     @State private var mtu: String
     @State private var cacheDays: String
     @State private var timeout: String
-    @State private var minimumSpeed: String
     @State private var strengthPosition: Double
     @State private var adjustingStrength = false
     @State private var validationError: String?
@@ -31,7 +29,6 @@ struct SettingsView: View {
         _mtu = State(initialValue: String(model.settings.mtu))
         _cacheDays = State(initialValue: String(model.settings.cacheDays))
         _timeout = State(initialValue: String(model.settings.probeTimeout))
-        _minimumSpeed = State(initialValue: model.settings.minimumDownloadMbps.formatted(.number.grouping(.never)))
     }
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
     var body: some View {
@@ -90,8 +87,12 @@ struct SettingsView: View {
                     HStack {
                         ForEach(Array(UserSettings.Strength.allCases.enumerated()), id: \.element.id) { index, strength in
                             if index > 0 { Spacer() }
-                            Text(t(LocalizedText(strength.label))).font(.caption)
-                                .foregroundStyle(selectedStrength == strength ? Color.accentColor : Color.secondary)
+                            let label = Text(t(LocalizedText(strength.label))).font(.caption)
+                            if selectedStrength == strength {
+                                label.foregroundStyle(.tint)
+                            } else {
+                                label.foregroundStyle(.secondary)
+                            }
                         }
                     }.accessibilityHidden(true)
                 }.padding(.vertical, 4)
@@ -106,20 +107,8 @@ struct SettingsView: View {
                 .contentShape(Rectangle())
                 .onTapGesture { focusedField = .timeout }
                 inputError(.timeout)
-                Toggle(t("下载测速"), isOn: setting(\.downloadTestEnabled)).accessibilityIdentifier("downloadTestSwitch")
-                HStack {
-                    Text(t("最小下载速度"))
-                    Spacer()
-                    TextField("3", text: $minimumSpeed).keyboardType(.decimalPad).multilineTextAlignment(.trailing).frame(width: 80)
-                        .focused($focusedField, equals: .minimumSpeed).accessibilityIdentifier("minimumDownloadSpeedField")
-                    Text("Mbps").foregroundStyle(.secondary)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture { focusedField = .minimumSpeed }
-                .disabled(!model.settings.downloadTestEnabled).opacity(model.settings.downloadTestEnabled ? 1 : 0.45)
-                inputError(.minimumSpeed)
             } header: { Label(t("优选"), systemImage: "sparkles") } footer: {
-                Text(t("\(model.settings.strength.label)强度：每轮最多检查 \(model.settings.strength.candidates) 个候选，入围最多 \(model.settings.strength.qualityCandidates) 个节点；稳定性检查 \(model.settings.strength.minimumRounds) 次，异常时最多补测到 \(model.settings.strength.maximumRounds) 次。取得 \(model.settings.strength.desiredResults) 个合格节点即结束，自动选择其中延迟最低的节点。"))
+                Text(t("最多 \(model.settings.strength.candidates) 个候选，每批 \(model.settings.strength.workers) 个。每个入围节点验证 \(model.settings.strength.minimumRounds) 次，找到 \(model.settings.strength.desiredResults) 个可用节点或达到 \(model.settings.strength.budgetSeconds) 秒即结束。"))
             }
             Section {
                 Toggle(t("缓存永不过期"), isOn: setting(\.cacheNeverExpires))
@@ -164,7 +153,6 @@ struct SettingsView: View {
                     dnsInput
                         .font(.system(.caption, design: .monospaced))
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
-                        .focused($focusedField, equals: .dns).accessibilityIdentifier("customDNSField")
                         .environment(\.layoutDirection, .leftToRight)
                 }.disabled(model.settings.doNotSetDNS).opacity(model.settings.doNotSetDNS ? 0.45 : 1)
                 inputError(.dns)
@@ -242,7 +230,7 @@ struct SettingsView: View {
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
         }
-        .task(id: [mtu, cacheDays, timeout, minimumSpeed, customDNS]) {
+        .task(id: [mtu, cacheDays, timeout, customDNS]) {
             do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
             saveTextInputs()
         }
@@ -280,17 +268,27 @@ struct SettingsView: View {
         let placeholder = t("留空使用默认 DNS 1.1.1.1")
         if #available(iOS 16.0, *) {
             TextField(placeholder, text: $customDNS, axis: .vertical).lineLimit(1...4)
+                .focused($focusedField, equals: .dns).accessibilityIdentifier("customDNSField")
         } else {
-            TextEditor(text: $customDNS)
-                .frame(height: legacyDNSHeight)
+            // Match the editor's text insets and keep a final empty line measurable.
+            Text(customDNS.isEmpty ? placeholder : customDNS + "\u{200B}")
+                .lineLimit(4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 5).padding(.vertical, 8)
+                .hidden().accessibilityHidden(true)
+                .overlay {
+                    TextEditor(text: $customDNS)
+                        .focused($focusedField, equals: .dns)
+                        .accessibilityLabel(t("自定义 DNS")).accessibilityIdentifier("customDNSField")
+                }
                 .overlay(alignment: .topLeading) {
                     if customDNS.isEmpty {
                         Text(placeholder).foregroundStyle(.secondary)
+                            .lineLimit(4)
                             .padding(.horizontal, 5).padding(.vertical, 8)
                             .allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
-                .accessibilityLabel(t("自定义 DNS"))
         }
     }
     private var selectedStrength: UserSettings.Strength {
@@ -384,13 +382,6 @@ struct SettingsView: View {
                     throw WARPError.message("探测超时应为 1–30 秒。")
                 }
                 value.probeTimeout = number
-            case .minimumSpeed:
-                let text = minimumSpeed.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
-                guard let number = Double(text), number.isFinite, (0.1...1000).contains(number) else {
-                    if !value.downloadTestEnabled { inputErrors[field] = nil; return }
-                    throw WARPError.message("最小下载速度应为 0.1–1000 Mbps。")
-                }
-                value.minimumDownloadMbps = number
             case .dns:
                 guard customDNS != model.settings.customDNS else { inputErrors[field] = nil; return }
                 value.customDNS = customDNS

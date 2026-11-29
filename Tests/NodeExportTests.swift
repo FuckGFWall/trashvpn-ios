@@ -12,8 +12,7 @@ final class NodeExportTests: XCTestCase {
         account.ipv4 = "172.16.0.2"; account.ipv6 = WARPConfiguration.masqueIPv6; account.reserved = [11, 22, 33]; account.state = .registered
         let nodes = family == .ipv4 ? Array(WARPEndpoint.fixtures(for: kind).prefix(2)) : [
             WARPEndpoint(host: kind == .masque ? "2606:4700:103::1" : "2606:4700:d0::1", port: kind == .masque ? 443 : 2408, kind: kind)]
-        let results = nodes.map { ProbeResult(endpoint: $0, samples: Array(repeating: 100, count: 8), testedAt: date,
-            downloadMbps: [12, 11, 12], googleSuccesses: 4, qualityVersion: 2) }
+        let results = nodes.map { ProbeResult(endpoint: $0, samples: Array(repeating: 100, count: 4), testedAt: date, qualityVersion: 4) }
         var settings = UserSettings(); settings.tunnelProtocol = kind; settings.addressFamily = family
         return (account, try NodeCache(account: account, results: results, now: date, family: family, settings: settings))
     }

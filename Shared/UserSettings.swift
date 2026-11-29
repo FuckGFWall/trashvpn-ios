@@ -12,29 +12,26 @@ struct UserSettings: Codable, Equatable, Sendable {
         case low, medium, high
         var id: String { rawValue }
         var label: String { switch self { case .low: return "低"; case .medium: return "中"; case .high: return "高" } }
-        var candidates: Int { switch self { case .low: return 64; case .medium: return 160; case .high: return 320 } }
-        var finalists: Int { switch self { case .low: return 6; case .medium: return 10; case .high: return 16 } }
+        var candidates: Int { switch self { case .low: return 48; case .medium: return 112; case .high: return 224 } }
+        var workers: Int { switch self { case .low: return 6; case .medium: return 8; case .high: return 10 } }
+        var desiredResults: Int { switch self { case .low: return 2; case .medium: return 4; case .high: return 8 } }
+        var budgetSeconds: Int { switch self { case .low: return 30; case .medium: return 65; case .high: return 130 } }
+        var historyHints: Int { switch self { case .low: return 1; case .medium: return 2; case .high: return 4 } }
+        var cacheSize: Int { self == .medium ? 5 : desiredResults }
+        var minimumRounds: Int { switch self { case .low: return 3; case .medium: return 4; case .high: return 5 } }
+
+        // Only used to validate records persisted by older app versions.
         var rounds: Int { switch self { case .low: return 5; case .medium: return 8; case .high: return 12 } }
         var requiredSuccesses: Int { switch self { case .low: return 4; case .medium: return 7; case .high: return 11 } }
         var downloadRounds: Int { switch self { case .low: return 2; case .medium: return 3; case .high: return 4 } }
-        var downloadBytes: Int { switch self { case .low: return 768 * 1024; case .medium: return 1536 * 1024; case .high: return 2 * 1024 * 1024 } }
-        var warmupBytes: Int { 512 * 1024 }
-        var maxDownloadMiB: Int { Int(ceil(Double(finalists * (downloadRounds * downloadBytes + warmupBytes)) / 1024 / 1024)) }
         var jitterFactor: Double { switch self { case .low: return 0.75; case .medium: return 0.6; case .high: return 0.5 } }
         var speedConsistency: Double { switch self { case .low: return 0.4; case .medium: return 0.55; case .high: return 0.7 } }
-        // Legacy round counts above remain available when reading already completed v2 caches.
-        var qualityCandidates: Int { switch self { case .low: return 4; case .medium: return 6; case .high: return 8 } }
-        var desiredResults: Int { switch self { case .low: return 2; case .medium: return 3; case .high: return 4 } }
-        var minimumRounds: Int { switch self { case .low: return 3; case .medium: return 4; case .high: return 5 } }
         var maximumRounds: Int { minimumRounds + 2 }
-        var measuredDownloadBytes: Int { switch self { case .low: return 768 * 1024; case .medium: return 1024 * 1024; case .high: return 1536 * 1024 } }
-        var downloadWarmupBytes: Int { 256 * 1024 }
-        var downloadBudgetMiB: Int { Int(ceil(Double(qualityCandidates * (measuredDownloadBytes + downloadWarmupBytes)) / 1024 / 1024)) }
     }
     static let defaultCacheDays = 7
     static let validCacheDays = 1...36_500
     static let secondsPerDay: TimeInterval = 86_400
-    var tunnelProtocol: WARPProtocol = .wg
+    var tunnelProtocol: WARPProtocol = .awg
     var theme: Theme = .system
     var language: AppLanguage = AppLanguage.system.resolved
     var addressFamily: IPAddressFamily = .ipv4
@@ -47,16 +44,9 @@ struct UserSettings: Codable, Equatable, Sendable {
     var cacheDays = Self.defaultCacheDays
     var cacheNeverExpires = false
     var probeTimeout = 5
-    var minimumDownloadMbps = 3.0
-    var downloadTestEnabled = true
-    var qualityProfile: ProbeQualityProfile { .init(strength: strength, downloadEnabled: downloadTestEnabled, minimumMbps: downloadTestEnabled ? minimumDownloadMbps : 0) }
-    // Bound payload time near a very low user-specified floor instead of timing out a valid slow link.
-    var measuredDownloadBytes: Int { min(strength.measuredDownloadBytes, max(64 * 1024, Int(minimumDownloadMbps * 1_000_000))) }
-    var downloadWarmupBytes: Int { min(strength.downloadWarmupBytes, max(16 * 1024, Int(minimumDownloadMbps * 250_000))) }
-
     init() {}
     enum CodingKeys: String, CodingKey {
-        case tunnelProtocol, theme, language, addressFamily, mtu, customDNS, dnsLeakProtection, doNotSetDNS, strength, cacheDays, cacheNeverExpires, probeTimeout, minimumDownloadMbps, downloadTestEnabled
+        case tunnelProtocol, theme, language, addressFamily, mtu, customDNS, dnsLeakProtection, doNotSetDNS, strength, cacheDays, cacheNeverExpires, probeTimeout
         case autoConnectAfterOptimization
     }
     private enum LegacyCodingKeys: String, CodingKey { case cacheHours }
@@ -77,8 +67,6 @@ struct UserSettings: Codable, Equatable, Sendable {
         cacheDays = try c.decodeIfPresent(Int.self, forKey: .cacheDays) ?? Self.daysForLegacyCache(hours: legacyHours)
         cacheNeverExpires = try c.decodeIfPresent(Bool.self, forKey: .cacheNeverExpires) ?? (legacyHours == 0)
         probeTimeout = try c.decodeIfPresent(Int.self, forKey: .probeTimeout) ?? probeTimeout
-        minimumDownloadMbps = try c.decodeIfPresent(Double.self, forKey: .minimumDownloadMbps) ?? minimumDownloadMbps
-        downloadTestEnabled = try c.decodeIfPresent(Bool.self, forKey: .downloadTestEnabled) ?? downloadTestEnabled
     }
     private static func daysForLegacyCache(hours: Int?) -> Int {
         switch hours {
@@ -107,7 +95,6 @@ struct UserSettings: Codable, Equatable, Sendable {
         guard mtu == 0 || (1280...1500).contains(mtu) else { throw WARPError.message("MTU 请填写 0（自动），或 1280–1500 的整数。") }
         guard Self.validCacheDays.contains(cacheDays) else { throw WARPError.message("缓存有效期请输入 1 至 36500 天的整数。") }
         guard (1...30).contains(probeTimeout) else { throw WARPError.message("探测超时应为 1–30 秒。") }
-        guard minimumDownloadMbps.isFinite, (0.1...1000).contains(minimumDownloadMbps) else { throw WARPError.message("最小下载速度应为 0.1–1000 Mbps。") }
         guard !(doNotSetDNS && dnsLeakProtection) else { throw WARPError.message("保留系统 DNS 时无法同时启用 DNS 防泄漏。") }
         if !doNotSetDNS { _ = try dnsServers() }
         var value = self
@@ -145,8 +132,8 @@ struct UserSettings: Codable, Equatable, Sendable {
 
     /// Preference-only changes do not invalidate measured nodes or move their original timestamp.
     var measurementFingerprint: String {
-        let components = ["quality-v3", addressFamily.rawValue, String(effectiveMTU), doNotSetDNS ? "system-dns" : ((try? dnsServers().joined(separator: ",")) ?? customDNS),
-            String(dnsLeakProtection), String(doNotSetDNS), strength.rawValue, String(probeTimeout), String(downloadTestEnabled), String(qualityProfile.minimumMbps)]
+        let components = ["warp-trace-v4", addressFamily.rawValue, String(effectiveMTU), doNotSetDNS ? "system-dns" : ((try? dnsServers().joined(separator: ",")) ?? customDNS),
+            String(dnsLeakProtection), String(doNotSetDNS), strength.rawValue, String(probeTimeout)]
         return SHA256.hash(data: Data(components.joined(separator: "|").utf8)).map { String(format: "%02x", $0) }.joined()
     }
     var supportsLegacyCache: Bool {

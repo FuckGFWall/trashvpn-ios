@@ -37,33 +37,4 @@ struct ConnectionLocation: Equatable, Sendable {
         let text: LocalizedText = "国家: \(flag)　数据中心: \(colo)"
         return text.localized(in: language)
     }
-
-    static func fetch(settings: UserSettings) async throws -> Self {
-        let primary = settings.doNotSetDNS ? "1.1.1.1" : "www.cloudflare.com"
-        do { return try await fetch(host: primary) }
-        catch {
-            try Task.checkCancellation()
-            // A cold tunnel or DNS lookup may transiently fail. Retry once with Cloudflare's
-            // TLS-valid literal address, still requiring warp=on/plus through the system VPN.
-            try await Task.sleep(nanoseconds: 1_000_000_000)
-            return try await fetch(host: "1.1.1.1")
-        }
-    }
-
-    private static func fetch(host: String) async throws -> Self {
-        let options = URLSessionConfiguration.ephemeral
-        options.connectionProxyDictionary = [:]
-        options.urlCredentialStorage = nil
-        options.timeoutIntervalForResource = 20
-        let session = URLSession(configuration: options)
-        defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: URL(string: "https://\(host)/cdn-cgi/trace?trashvpn=\(UUID().uuidString)")!)
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        request.timeoutInterval = 15
-        let (data, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200, let location = Self(trace: data) else {
-            throw WARPError.message("暂时无法读取当前 WARP 出口位置。")
-        }
-        return location
-    }
 }

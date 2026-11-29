@@ -1,7 +1,7 @@
 import Foundation
 
 struct PreparationProgress: Codable, Equatable, Sendable {
-    enum Stage: String, Codable, Sendable { case checking, credentials, registering, enrolling, validating, registered, candidates, screening, shortlist, retesting, downloading, ranking, saving, finalizing, ready, paused, failed }
+    enum Stage: String, Codable, Sendable { case checking, credentials, registering, enrolling, validating, registered, candidates, screening, retesting, ranking, saving, finalizing, ready, paused, failed }
     let stage: Stage
     var fraction: Double
     let title: LocalizedText
@@ -10,20 +10,19 @@ struct PreparationProgress: Codable, Equatable, Sendable {
     var substepTotal: Int? = nil
     var substepLabel: String? = nil
     var steps: [Stage]? = nil
-    static let registrationMilestone = 1.0 / 3.0
-    static func plan(existing: WARPAccount?, download: Bool) -> [Stage] {
+    static let registrationMilestone = 0.25
+    static func plan(existing: WARPAccount?) -> [Stage] {
         var stages: [Stage] = [.checking]
         if existing?.isRegistered != true {
             stages += [.credentials]
             if existing?.id.isEmpty != false { stages.append(.registering) }
             stages += [.enrolling, .validating]
         }
-        stages += [.registered, .candidates, .screening, .shortlist, .retesting]
-        if download { stages.append(.downloading) }
+        stages += [.registered, .candidates, .screening, .retesting]
         return stages + [.ranking, .saving, .finalizing]
     }
-    var totalSteps: Int { (steps ?? Self.plan(existing: nil, download: true)).count }
-    var overallStep: Int? { (steps ?? Self.plan(existing: nil, download: true)).firstIndex(of: stage).map { $0 + 1 } }
+    var totalSteps: Int { (steps ?? Self.plan(existing: nil)).count }
+    var overallStep: Int? { (steps ?? Self.plan(existing: nil)).firstIndex(of: stage).map { $0 + 1 } }
     var displayTitle: String {
         guard let overallStep else { return title.source }
         let prefix = "\(overallStep)/\(totalSteps) \(title)"
