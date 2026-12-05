@@ -21,7 +21,8 @@ struct SettingsView: View {
     @State private var exportAvailabilityError: String?
     private var exportFormats: [NodeExportFormat] { NodeExportFormat.available(for: model.settings.tunnelProtocol) }
     private var activeExportFormat: NodeExportFormat { exportFormats.contains(exportFormat) ? exportFormat : .clash }
-    private var exportKey: String { model.settings.tunnelProtocol.rawValue + ":" + model.settings.addressFamily.rawValue }
+    private var exportKey: String { model.settings.protocolKey + ":" + exportFamily.rawValue }
+    private var exportFamily: IPAddressFamily { model.settings.connectionSettings.addressFamily }
     init(model: VPNModel) {
         self.model = model
         _strengthPosition = State(initialValue: Double(UserSettings.Strength.allCases.firstIndex(of: model.settings.strength) ?? 1))
@@ -33,13 +34,16 @@ struct SettingsView: View {
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
     var body: some View {
         Form {
-            Section {
-                choiceMenu("隧道协议", choices: WARPProtocol.allCases, selection: setting(\.tunnelProtocol)) {
-                    t(LocalizedText($0.label))
-                }
-                .disabled(model.switching || model.active && !model.connected)
-                .accessibilityIdentifier("protocolPicker")
-            } header: { Label(t("连接协议"), systemImage: "lock.shield") }
+            if model.settings.activeLayers != nil {
+                Section {
+                    choiceMenu("内层协议", choices: WARPLayerProtocol.allCases, selection: setting(\.warpLayers.inner)) { $0.kind.label }
+                        .disabled(!model.canChangeProtocol)
+                        .accessibilityIdentifier("innerProtocolPicker")
+                    choiceMenu("外层协议", choices: WARPLayerProtocol.allCases, selection: setting(\.warpLayers.outer)) { $0.kind.label }
+                        .disabled(!model.canChangeProtocol)
+                        .accessibilityIdentifier("outerProtocolPicker")
+                } header: { Label(t("连接协议"), systemImage: "lock.shield") }
+            }
             Section {
                 Menu {
                     ForEach(UserSettings.Theme.allCases) { theme in
@@ -131,11 +135,21 @@ struct SettingsView: View {
                 .opacity(model.settings.cacheNeverExpires ? 0.45 : 1)
                 inputError(.cacheDays)
             } header: { Label(t("缓存"), systemImage: "internaldrive") }
+            routingSection
             Section {
-                choiceMenu("地址族", choices: IPAddressFamily.allCases, selection: setting(\.addressFamily)) {
-                    t(LocalizedText($0.label))
+                if model.settings.activeLayers != nil {
+                    HStack {
+                        Text(t("地址族"))
+                        Spacer()
+                        Text("IPv4").foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("addressFamilyPicker")
+                } else {
+                    choiceMenu("地址族", choices: IPAddressFamily.allCases, selection: setting(\.addressFamily)) {
+                        t(LocalizedText($0.label))
+                    }
+                    .accessibilityIdentifier("addressFamilyPicker")
                 }
-                .accessibilityIdentifier("addressFamilyPicker")
                 HStack {
                     Text(t("MTU"))
                     Spacer()
@@ -264,6 +278,48 @@ struct SettingsView: View {
         } message: { Text(validationError ?? model.errorMessage ?? "") }
         .preferredColorScheme(model.settings.theme.colorScheme)
     }
+
+    private var routingSection: some View {
+        Section {
+            choiceMenu("当前地区", choices: RoutingRegion.allCases, selection: setting(\.routing.region)) { t($0.label) }
+                .disabled(!model.canChangeProtocol)
+                .accessibilityIdentifier("routingRegionPicker")
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 12) {
+                    let date = model.routingLastUpdated?.formatted(.dateTime.year().month().day().locale(model.settings.language.locale))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(t("上次更新"))
+                        Text(date ?? t("尚未下载")).foregroundStyle(.secondary).font(.caption)
+                            .accessibilityIdentifier("routingUpdatedAt")
+                    }
+                    Spacer()
+                    Button { model.downloadRoutingRules() } label: {
+                        Label(t("下载"), systemImage: "arrow.down.circle").font(.subheadline)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(model.routingDownloading)
+                    .accessibilityIdentifier("downloadRoutingRules")
+                }
+                if let update = model.routingUpdateProgress {
+                    Text(t(update.title)).font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("routingDownloadStatus")
+                    if model.routingDownloading {
+                        if let fraction = update.fraction {
+                            ProgressView(value: fraction).accessibilityIdentifier("routingDownloadProgress")
+                        } else {
+                            ProgressView().progressViewStyle(.linear).accessibilityIdentifier("routingDownloadProgress")
+                        }
+                    }
+                }
+            }
+        } header: {
+            Label(t("路由"), systemImage: "arrow.triangle.branch")
+        } footer: {
+            if model.routingUsesGlobalFallback {
+                Text(t("该地区规则暂不可用，分流就绪前使用全局路由。"))
+            }
+        }
+    }
     @ViewBuilder private var dnsInput: some View {
         let placeholder = t("留空使用默认 DNS 1.1.1.1")
         if #available(iOS 16.0, *) {
@@ -328,15 +384,15 @@ struct SettingsView: View {
     }
     private func refreshExportCount() {
         do {
-            exportCount = try model.cachedExportCount(kind: model.settings.tunnelProtocol, family: model.settings.addressFamily)
+            exportCount = try model.cachedExportCount(kind: model.settings.tunnelProtocol, family: exportFamily)
             exportAvailabilityError = nil
         } catch { exportCount = 0; exportAvailabilityError = error.localizedDescription }
     }
     private func copyNodes() {
         do {
-            let payload = try model.exportCachedNodes(kind: model.settings.tunnelProtocol, family: model.settings.addressFamily, format: activeExportFormat)
+            let payload = try model.exportCachedNodes(kind: model.settings.tunnelProtocol, family: exportFamily, format: activeExportFormat)
             UIPasteboard.general.string = payload.text
-            exportFeedback = "已复制 \(payload.count) 个 \(model.settings.tunnelProtocol.label) · \(model.settings.addressFamily.label) 节点。"
+            exportFeedback = "已复制 \(payload.count) 个 \(model.settings.tunnelProtocol.label) · \(exportFamily.label) 节点。"
         } catch { validationError = error.localizedDescription; refreshExportCount() }
     }
     private func setting<Value>(_ keyPath: WritableKeyPath<UserSettings, Value>) -> Binding<Value> {

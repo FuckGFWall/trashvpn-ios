@@ -10,7 +10,7 @@ settings:
     DEVELOPMENT_TEAM: 4LQT8WXV3K
     CODE_SIGN_STYLE: Automatic
     MARKETING_VERSION: 1.0.1
-    CURRENT_PROJECT_VERSION: 10028
+    CURRENT_PROJECT_VERSION: 10029
     SWIFT_VERSION: '5.0'
     TARGETED_DEVICE_FAMILY: '1,2'
     ENABLE_USER_SCRIPT_SANDBOXING: false
@@ -32,9 +32,13 @@ targets:
         buildPhase: resources
       - path: App/TermsOfUse.md
         buildPhase: resources
+      - path: BundledRoutingRules
+        type: folder
+        buildPhase: resources
       - path: Localizations
         buildPhase: resources
       - path: Shared
+      - path: Widget/ToggleVPNIntent.swift
       - path: Vendor/ClashAdapter/ProviderLifecycle.swift
     info:
       path: App/Info.plist
@@ -96,6 +100,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.leo.TrashVPN.Widget
         APPLICATION_EXTENSION_API_ONLY: true
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VPN_WIDGET_EXTENSION"
         CODE_SIGN_ENTITLEMENTS: Widget/Widget.entitlements
   Clash:
     type: framework
@@ -137,6 +142,9 @@ targets:
       - path: PacketTunnel
         excludes: ['*.entitlements']
       - path: Localizations
+        buildPhase: resources
+      - path: BundledRoutingRules
+        type: folder
         buildPhase: resources
       - path: Shared
       - path: Vendor/ClashAdapter

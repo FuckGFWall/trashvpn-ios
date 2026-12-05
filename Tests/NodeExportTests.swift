@@ -53,7 +53,7 @@ final class NodeExportTests: XCTestCase {
     func testClashYAMLIsAcceptedByActualSDKForEveryProtocolAndFamily() throws {
         for family in IPAddressFamily.allCases {
             try CoreRuntime.setup(isExtension: false, family: family)
-            for kind in WARPProtocol.allCases {
+            for kind in WARPProtocol.singleHopCases {
                 let (account, cache) = try fixture(kind, family: family)
                 let payload = try NodeExporter.render(cache: cache, account: account, format: .clash, mtu: 1280)
                 var error: NSError?
@@ -100,7 +100,7 @@ final class NodeExportTests: XCTestCase {
 
     func testExportReadsOnlyRequestedLocalProtocolAndDoesNotRefreshItsAge() throws {
         let accounts = MemoryAccounts(); let caches = MemoryCaches()
-        for kind in WARPProtocol.allCases {
+        for kind in WARPProtocol.singleHopCases {
             let (account, cache) = try fixture(kind); try accounts.save(account); try caches.save(cache)
         }
         let service = NodeExportService(accounts: accounts, caches: caches)

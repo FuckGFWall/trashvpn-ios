@@ -68,12 +68,68 @@ final class WARPConfigurationTests: XCTestCase {
 
     func testActualSDKAcceptsAllThreeCredentialFormats() throws {
         try CoreRuntime.setup(isExtension: false)
-        for kind in WARPProtocol.allCases {
+        for kind in WARPProtocol.singleHopCases {
             let endpoints = WARPEndpoint.fixtures(for: kind)
             let content = try WARPConfiguration.render(endpoints: endpoints, selected: endpoints[0],
                 account: account(kind), tunnel: false)
             var error: NSError?
             XCTAssertTrue(ClashCheckConfig(content, &error), "\(kind.label): \(error?.localizedDescription ?? "unknown")")
+        }
+    }
+
+    func testActualSDKAcceptsEveryWARPInWARPLayerPair() throws {
+        var identity = account(.wwarp)
+        var outerIdentity = account(.wg)
+        outerIdentity.id = "outer-id"
+        identity.outer = .carrier(outerIdentity)
+        try CoreRuntime.setup(isExtension: false)
+        for outer in WARPLayerProtocol.allCases {
+            for inner in WARPLayerProtocol.allCases {
+                var preferences = UserSettings().forProtocol(.wwarp)
+                preferences.warpLayers = .init(inner: inner, outer: outer)
+                let nodes = WARPEndpoint.fixtures(for: inner.kind).dropFirst().map {
+                    WARPEndpoint.chained(inner: $0, outer: WARPEndpoint.fixtures(for: outer.kind)[0], layers: preferences.warpLayers)
+                }
+                let first = try XCTUnwrap(nodes.first)
+                let content = try WARPConfiguration.render(endpoints: nodes, selected: first, account: identity, tunnel: false,
+                    settings: preferences, probePorts: nodes.indices.map { UInt16(41000 + $0) })
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any])
+                let proxies = try XCTUnwrap(object["proxies"] as? [[String: Any]])
+                XCTAssertEqual(proxies.count, nodes.count + 1)
+                XCTAssertTrue(proxies.allSatisfy { $0["persistent-keepalive"] as? Int == 0 })
+                let carrier = try XCTUnwrap(proxies.first)
+                XCTAssertEqual(carrier["private-key"] as? String, outerIdentity.privateKey)
+                XCTAssertEqual(carrier["amnezia-wg-option"] != nil, outer == .awg)
+                XCTAssertEqual(carrier["mtu"] as? Int, 1280)
+                XCTAssertNil(carrier["dialer-proxy"])
+                XCTAssertNil(carrier["dns"])
+                for proxy in proxies.dropFirst() {
+                    XCTAssertEqual(proxy["private-key"] as? String, identity.privateKey)
+                    XCTAssertEqual(proxy["amnezia-wg-option"] != nil, inner == .awg)
+                    XCTAssertEqual(proxy["dialer-proxy"] as? String, carrier["name"] as? String)
+                    XCTAssertEqual(proxy["mtu"] as? Int, 1220)
+                }
+                XCTAssertEqual((object["tun"] as? [String: Any])?["enable"] as? Bool, false)
+                XCTAssertEqual((object["listeners"] as? [[String: Any]])?.compactMap { $0["proxy"] as? String }, nodes.map(\.name))
+                var error: NSError?
+                XCTAssertTrue(ClashCheckConfig(content, &error), error?.localizedDescription ?? "invalid chain")
+                let active = try WARPConfiguration.render(endpoints: [first], selected: first, account: identity, tunnel: true, settings: preferences)
+                XCTAssertTrue(ClashCheckConfig(active, &error), error?.localizedDescription ?? "invalid chain tunnel")
+                let tunnelConfig = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(active.utf8)) as? [String: Any])
+                let tunnelProxies = try XCTUnwrap(tunnelConfig["proxies"] as? [[String: Any]])
+                XCTAssertTrue(tunnelProxies.allSatisfy { $0["persistent-keepalive"] as? Int == 0 })
+                let routes = try TunnelNetworkSettings.make(endpoint: first, mtu: 1280, dnsAddress: "198.18.0.2", preferences: preferences)
+                XCTAssertEqual(routes.tunnelRemoteAddress, first.transportEndpoint.host)
+                XCTAssertEqual(routes.ipv4Settings?.excludedRoutes?.map(\.destinationAddress), [first.transportEndpoint.host])
+                let now = Date()
+                let sample = ProbeResult(endpoint: first, samples: [70, 81, 83, 78], testedAt: now, qualityVersion: 4)
+                let cache = try NodeCache(account: identity, results: [sample], now: now, settings: preferences)
+                let exported = try NodeExporter.render(cache: cache, account: identity, format: .clash, mtu: 1280)
+                XCTAssertEqual(exported.count, 1)
+                XCTAssertTrue(exported.text.contains("dialer-proxy:"))
+                XCTAssertTrue(ClashCheckConfig(exported.text, &error), error?.localizedDescription ?? "invalid chain export")
+                XCTAssertThrowsError(try NodeExporter.render(cache: cache, account: identity, format: .singBox, mtu: 1280))
+            }
         }
     }
 
@@ -84,7 +140,7 @@ final class WARPConfigurationTests: XCTestCase {
         let legacy = try JSONDecoder().decode(WARPEndpoint.self, from: Data(#"{"host":"8.39.125.159","port":2408}"#.utf8))
         XCTAssertEqual(legacy.kind, .wg)
         XCTAssertEqual(WARPEndpoint.lookup("8.39.125.159:2408"), legacy)
-        XCTAssertEqual(WARPProtocol.allCases, [.awg, .wg, .masque])
+        XCTAssertEqual(WARPProtocol.allCases, [.awg, .wg, .masque, .wwarp])
         XCTAssertEqual(UserSettings().tunnelProtocol, .awg)
         let saved = try? JSONDecoder().decode(UserSettings.self, from: Data(#"{"tunnelProtocol":"wg"}"#.utf8))
         XCTAssertEqual(saved?.tunnelProtocol, .wg)

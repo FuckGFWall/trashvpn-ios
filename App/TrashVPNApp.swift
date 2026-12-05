@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct TrashVPNApp: App {
-    @StateObject private var model = VPNModel()
+    @StateObject private var model = VPNModel.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var showingTerms = false
     @State private var canStart = false
@@ -35,6 +35,13 @@ struct TrashVPNApp: App {
                     if canStart {
                         await model.prepare()
                         runPendingWidgetAction()
+                    }
+                }
+                .task(id: canStart && scenePhase == .active) {
+                    guard canStart, scenePhase == .active else { return }
+                    while !Task.isCancelled {
+                        model.refreshRoutingIfNeeded()
+                        do { try await Task.sleep(nanoseconds: 15 * 60 * 1_000_000_000) } catch { break }
                     }
                 }
                 .onOpenURL { url in

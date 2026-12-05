@@ -13,7 +13,7 @@ struct NodeMeasurementStore {
     }
     private func url(_ cache: NodeCache) throws -> URL {
         let root = try root ?? WARPConfiguration.container()
-        return root.appendingPathComponent("measurements-\(cache.kind.rawValue)-\(cache.addressFamily.rawValue).json")
+        return root.appendingPathComponent("measurements-\(cache.kind.storageKey(layers: cache.warpLayers))-\(cache.addressFamily.rawValue).json")
     }
     func load(for cache: NodeCache) -> [String: NodeMeasurement] {
         guard let url = try? url(cache), let data = try? Data(contentsOf: url),

@@ -158,7 +158,7 @@ final class Stage3DeviceTests: XCTestCase {
     func test10CollapsedNodesAndAutomaticFirstChoice() throws {
         let app = launch()
         waitReady(app)
-        XCTAssertFalse(app.buttons["protocolPicker"].exists)
+        XCTAssertTrue(app.buttons["homeProtocolPicker"].exists)
         XCTAssertFalse(app.buttons["automaticNode"].exists)
         XCTAssertTrue(app.otherElements["preparationProgress"].exists || app.descendants(matching: .any)["preparationProgress"].exists)
         shot(app, "Home unified progress and collapsed nodes")
@@ -179,7 +179,7 @@ final class Stage3DeviceTests: XCTestCase {
         let app = launch("awg")
         waitReady(app)
         showSettings(app)
-        XCTAssertTrue(app.buttons["protocolPicker"].exists)
+        XCTAssertFalse(app.buttons["homeProtocolPicker"].exists)
         app.buttons["themePicker"].tap(); app.buttons["浅色"].tap()
         shot(app, "Settings light theme")
         app.buttons["themePicker"].tap(); app.buttons["深色"].tap()
@@ -255,7 +255,7 @@ final class Stage3DeviceTests: XCTestCase {
         waitReady(app)
         connect(app); verify(app)
         showSettings(app)
-        XCTAssertFalse(app.buttons["protocolPicker"].isEnabled)
+        XCTAssertFalse(app.buttons["homeProtocolPicker"].exists)
         fill(app.textFields["mtuField"], "1360", app: app)
         saveSettings(app)
         verify(app)
@@ -271,12 +271,12 @@ final class Stage3DeviceTests: XCTestCase {
         shot(app, "New connection applied MTU 1360 and no issued DNS")
     }
 
-    func test60MASQUEHostnameDNSAndProtocolOnlyInSettings() throws {
+    func test60MASQUEHostnameDNSAndHomeProtocolMenu() throws {
         let app = launch("masque")
         waitReady(app)
+        switchProtocol("WG", app: app)
+        switchProtocol("MASQUE", app: app)
         showSettings(app)
-        app.buttons["protocolPicker"].tap(); app.buttons["WG"].tap()
-        app.buttons["protocolPicker"].tap(); app.buttons["MASQUE"].tap()
         fill(app.descendants(matching: .any)["customDNSField"].firstMatch, "https://cloudflare-dns.com/dns-query", app: app)
         reveal(app.buttons["strengthPicker"], app: app)
         openMenu("strengthPicker", option: "低", app: app); app.buttons["低"].tap()
@@ -284,7 +284,7 @@ final class Stage3DeviceTests: XCTestCase {
         fill(app.textFields["timeoutField"], "10", app: app)
         saveSettings(app)
         waitReady(app)
-        XCTAssertFalse(app.buttons["protocolPicker"].exists)
+        XCTAssertEqual(app.buttons["homeProtocolPicker"].value as? String, "MASQUE")
         connect(app); verify(app)
         shot(app, "MASQUE with hostname DoH and protected bootstrap DNS")
         disconnect(app)
@@ -425,9 +425,9 @@ final class Stage3DeviceTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["exportStatus"].label.hasPrefix("复制本地缓存中的 "))
         shot(app, "MASQUE Clash export copied from local cache")
 
-        let picker = app.buttons["protocolPicker"]
-        for _ in 0..<7 where !visible(picker, app: app) { app.swipeDown() }
-        picker.tap(); app.buttons["WG"].tap()
+        saveSettings(app)
+        switchProtocol("WG", app: app)
+        showSettings(app)
         reveal(app.buttons["exportFormatMenu"], app: app)
         app.buttons["exportFormatMenu"].tap()
         XCTAssertTrue(app.buttons["V2Ray"].exists)
@@ -436,8 +436,9 @@ final class Stage3DeviceTests: XCTestCase {
         XCTAssertEqual(app.buttons["exportFormatMenu"].value as? String, "V2Ray")
         shot(app, "WireGuard exposes all three export formats")
 
-        for _ in 0..<7 where !visible(picker, app: app) { app.swipeDown() }
-        picker.tap(); app.buttons["AWG"].tap()
+        saveSettings(app)
+        switchProtocol("AWG", app: app)
+        showSettings(app)
         reveal(app.buttons["exportFormatMenu"], app: app)
         XCTAssertEqual(app.buttons["exportFormatMenu"].value as? String, "Clash")
         app.buttons["exportFormatMenu"].tap()
@@ -446,8 +447,9 @@ final class Stage3DeviceTests: XCTestCase {
         try XCTUnwrap(app.buttons.matching(NSPredicate(format: "label == %@", "Clash")).allElementsBoundByIndex.last).tap()
         shot(app, "AWG filters unsupported export formats")
 
-        for _ in 0..<7 where !visible(picker, app: app) { app.swipeDown() }
-        picker.tap(); app.buttons["MASQUE"].tap()
+        saveSettings(app)
+        switchProtocol("MASQUE", app: app)
+        showSettings(app)
         reveal(app.buttons["strengthPicker"], app: app)
         openMenu("strengthPicker", option: "高", app: app); app.buttons["高"].tap()
         fill(app.textFields["timeoutField"], "9", app: app)
@@ -502,11 +504,8 @@ final class Stage3DeviceTests: XCTestCase {
         return (state, report)
     }
     private func switchProtocol(_ kind: String, app: XCUIApplication) {
-        showSettings(app)
-        let picker = app.buttons["protocolPicker"]
-        XCTAssertTrue(picker.waitForExistence(timeout: 5)); XCTAssertTrue(picker.isEnabled)
-        picker.tap(); app.buttons[kind].tap()
-        self.settingsBack(app).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        openMenu("homeProtocolPicker", option: kind, app: app)
+        app.buttons[kind].tap()
     }
     private func assertSameTunnel(_ before: [String: Any], _ after: [String: Any]) {
         XCTAssertEqual(before["sessionID"] as? String, after["sessionID"] as? String)
@@ -809,6 +808,10 @@ final class Stage3DeviceTests: XCTestCase {
         let scan = app.buttons["scanButton"], latency = app.buttons["latencyTestButton"]
         XCTAssertEqual(scan.frame.height, latency.frame.height, accuracy: 1)
         shot(app, "Home selection title and matching action buttons")
+        openMenu("homeProtocolPicker", option: "AWG", app: app)
+        for title in ["WG", "AWG", "MASQUE", "WARP-in-WARP"] { XCTAssertTrue(app.buttons[title].exists) }
+        app.buttons["AWG"].tap()
+        switchProtocol("MASQUE", app: app)
         showSettings(app)
         XCTAssertTrue(app.navigationBars["设置"].exists)
         XCTAssertFalse(app.buttons["settingsDone"].exists)
@@ -817,12 +820,8 @@ final class Stage3DeviceTests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["customDNSField"].firstMatch.exists)
         XCTAssertFalse(app.staticTexts["1.1.1.1"].exists)
         XCTAssertFalse(app.staticTexts["https://dns.example.com/dns-query"].exists)
-        XCTAssertFalse(app.segmentedControls["protocolPicker"].exists)
+        XCTAssertFalse(app.buttons["homeProtocolPicker"].exists)
         XCTAssertFalse(app.segmentedControls["addressFamilyPicker"].exists)
-        openMenu("protocolPicker", option: "AWG", app: app)
-        for title in ["WG", "AWG", "MASQUE"] { XCTAssertTrue(app.buttons[title].exists) }
-        app.buttons["AWG"].tap()
-        openMenu("protocolPicker", option: "MASQUE", app: app); app.buttons["MASQUE"].tap()
         openMenu("addressFamilyPicker", option: "IPv6", app: app)
         XCTAssertTrue(app.buttons["IPv4"].exists); XCTAssertTrue(app.buttons["IPv6"].exists)
         app.buttons["IPv6"].tap()
@@ -844,8 +843,8 @@ final class Stage3DeviceTests: XCTestCase {
         // Terminate on the settings page: no back or save action may be required for persistence.
         app.terminate(); app.launchArguments = []; app.launch()
         XCTAssertTrue(app.buttons["connectButton"].waitForExistence(timeout: 20))
+        XCTAssertEqual(app.buttons["homeProtocolPicker"].value as? String, "MASQUE")
         showSettings(app)
-        XCTAssertTrue(app.buttons["protocolPicker"].label.contains("MASQUE"))
         XCTAssertTrue(app.buttons["addressFamilyPicker"].label.contains("IPv4"))
         XCTAssertEqual(app.textFields["mtuField"].value as? String, "1400")
         XCTAssertEqual(app.descendants(matching: .any)["customDNSField"].firstMatch.value as? String, "https://1.1.1.1/dns-query")
@@ -1075,6 +1074,97 @@ final class Stage3DeviceTests: XCTestCase {
         XCTAssertEqual(app.buttons["connectButton"].value as? String, "Disconnected")
     }
 
+    func test173WARPInWARPLayersAreIndependentAndPersisted() {
+        let app = XCUIApplication()
+        let fixture = Data(#"{"language":"zh-Hans","tunnelProtocol":"wg","addressFamily":"ipv6"}"#.utf8)
+        app.launchArguments = ["--test-offline-ui", "--settings-json=" + fixture.base64EncodedString()]
+        app.launch()
+        XCTAssertTrue(app.buttons["settingsButton"].waitForExistence(timeout: 20))
+        showSettings(app)
+        let inner = app.buttons["innerProtocolPicker"]
+        let outer = app.buttons["outerProtocolPicker"]
+        XCTAssertFalse(inner.exists)
+        XCTAssertFalse(outer.exists)
+        saveSettings(app)
+        switchProtocol("WARP-in-WARP", app: app)
+        showSettings(app)
+        XCTAssertTrue(inner.waitForExistence(timeout: 5))
+        XCTAssertTrue(inner.label.contains("WG"))
+        XCTAssertTrue(outer.label.contains("WG"))
+        openMenu("outerProtocolPicker", option: "AWG", app: app)
+        app.buttons["AWG"].tap()
+        XCTAssertFalse(inner.label.contains("AWG"))
+        XCTAssertTrue(outer.label.contains("AWG"))
+        app.terminate()
+        app.launchArguments = ["--test-offline-ui"]
+        app.launch()
+        XCTAssertTrue(app.buttons["settingsButton"].waitForExistence(timeout: 20))
+        showSettings(app)
+        XCTAssertFalse(inner.label.contains("AWG"))
+        XCTAssertTrue(outer.label.contains("AWG"))
+        saveSettings(app)
+        switchProtocol("WG", app: app)
+        showSettings(app)
+        XCTAssertFalse(inner.exists)
+        let family = app.buttons["addressFamilyPicker"]
+        reveal(family, app: app)
+        XCTAssertTrue(family.label.contains("IPv6"))
+    }
+
+    func test174HomeRoutingMenuAndRegionSettingsPersist() {
+        let app = XCUIApplication()
+        let fixture = Data(#"{"language":"zh-Hans","tunnelProtocol":"awg"}"#.utf8)
+        app.launchArguments = ["--test-offline-ui", "--settings-json=" + fixture.base64EncodedString()]
+        app.launch()
+        XCTAssertTrue(app.buttons["settingsButton"].waitForExistence(timeout: 20))
+        let routing = app.buttons["homeRoutingPicker"]
+        let tunnel = app.buttons["homeProtocolPicker"]
+        XCTAssertEqual(routing.value as? String, "分流")
+        XCTAssertEqual(tunnel.value as? String, "AWG")
+        XCTAssertLessThan(routing.frame.maxX, tunnel.frame.minX)
+        XCTAssertLessThan(routing.frame.width, app.frame.width / 2)
+        let routingCenter = routing.frame.midX
+        let protocolCenter = tunnel.frame.midX
+        let shortProtocolWidth = tunnel.frame.width
+        XCTAssertEqual((routingCenter + protocolCenter) / 2, app.frame.midX, accuracy: 2)
+        XCTAssertLessThan(protocolCenter - routingCenter, app.frame.width * 0.45)
+        openMenu("homeRoutingPicker", option: "全局", app: app)
+        app.buttons["全局"].tap()
+        XCTAssertEqual(routing.value as? String, "全局")
+        switchProtocol("WARP-in-WARP", app: app)
+        XCTAssertEqual(tunnel.value as? String, "WARP-in-WARP")
+        XCTAssertGreaterThan(tunnel.frame.width, shortProtocolWidth)
+        XCTAssertEqual(routing.frame.midX, routingCenter, accuracy: 2)
+        XCTAssertEqual(tunnel.frame.midX, protocolCenter, accuracy: 2)
+        XCTAssertLessThan(routing.frame.maxX, tunnel.frame.minX)
+        switchProtocol("AWG", app: app)
+
+        showSettings(app)
+        XCTAssertFalse(app.buttons["innerProtocolPicker"].exists)
+        XCTAssertFalse(app.buttons["routingModePicker"].exists)
+        let region = app.buttons["routingRegionPicker"]
+        reveal(region, app: app)
+        XCTAssertTrue(region.label.contains("中国"))
+        let updated = app.staticTexts["routingUpdatedAt"]
+        reveal(updated, app: app)
+        XCTAssertNotEqual(updated.label, "尚未下载")
+        XCTAssertTrue(app.buttons["downloadRoutingRules"].exists)
+        openMenu("routingRegionPicker", option: "伊朗", app: app)
+        XCTAssertTrue(app.buttons["俄罗斯"].exists)
+        app.buttons["伊朗"].tap()
+        XCTAssertEqual(updated.label, "尚未下载")
+
+        app.terminate()
+        app.launchArguments = ["--test-offline-ui"]
+        app.launch()
+        XCTAssertTrue(routing.waitForExistence(timeout: 20))
+        XCTAssertEqual(routing.value as? String, "全局")
+        showSettings(app)
+        reveal(region, app: app)
+        XCTAssertTrue(region.label.contains("伊朗"))
+        XCTAssertFalse(app.buttons["homeProtocolPicker"].exists)
+    }
+
     func test161PowerRingTransitionsAndLargerCountryFlag() throws {
         let app = launch("masque", reset: false, fixture: ["tunnelProtocol": "masque", "addressFamily": "ipv4",
             "language": "zh-Hans", "cacheHours": 0])
@@ -1094,7 +1184,7 @@ final class Stage3DeviceTests: XCTestCase {
             location.exists && location.label.contains("数据中心:")
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [found], timeout: 45), .completed)
-        shot(app, "Orange ring and larger flag with original caption text")
+        shot(app, "Orange ring with flag, data-center code and latency icons")
         disconnect(app)
         shot(app, "Ring returned to gray after disconnecting VPN")
     }
@@ -1169,11 +1259,8 @@ final class Stage3DeviceTests: XCTestCase {
         XCTAssertTrue(settingsBack(app).exists)
         leftEdge.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.86, dy: 0.47)))
         XCTAssertTrue(home.waitForExistence(timeout: 5))
+        switchProtocol("WG", app: app)
         showSettings(app)
-
-        openMenu("protocolPicker", option: "MASQUE", app: app)
-        XCTAssertTrue(app.buttons["WG"].exists)
-        app.buttons["WG"].tap()
 
         let autoConnect = app.switches["autoConnectAfterOptimizationSwitch"]
         reveal(autoConnect, app: app)

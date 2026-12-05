@@ -21,9 +21,14 @@ struct CachedNodeChoice: Equatable, Sendable {
 enum CachedTunnelTarget {
     /// A cache must match the running network snapshot; queued MTU/DNS changes stay queued.
     static func load(kind: WARPProtocol, running: UserSettings, latest: UserSettings,
-        accounts: any AccountStoring, caches: any NodeCacheStoring, now: Date = Date()) throws -> NodeCache? {
-        let settings = running.forProtocol(kind).withCachePolicy(from: latest)
-        guard let account = try accounts.load(kind), let cache = try caches.load(kind, family: settings.addressFamily),
+        accounts: any AccountStoring, caches: any NodeCacheStoring, now: Date = Date(),
+        layers: WARPLayers? = nil) throws -> NodeCache? {
+        var target = running.forProtocol(kind).withCachePolicy(from: latest)
+        if kind == .wwarp { target.warpLayers = layers ?? latest.warpLayers }
+        else if running.tunnelProtocol == .wwarp { target.addressFamily = latest.addressFamily }
+        let settings = target.connectionSettings
+        guard settings.addressFamily == running.addressFamily,
+              let account = try accounts.load(kind), let cache = try caches.load(for: settings),
               cache.isValid(for: account, now: now, family: settings.addressFamily, settings: settings) else { return nil }
         return cache
     }
@@ -42,10 +47,12 @@ struct ActiveTunnelState: Codable, Equatable, Sendable {
     var revision: Int = 0
     var lastRequestID: UUID? = nil
     var tunOpenCount: Int = 1
+    var routingRevision: String? = nil
 
     func selecting(_ endpoint: WARPEndpoint, automatic: Bool, requestID: UUID, settings: UserSettings) -> Self {
         var next = Self(sessionID: sessionID, startedAt: startedAt, endpoint: endpoint, settings: settings, automatic: automatic)
         next.revision = revision + 1; next.lastRequestID = requestID; next.tunOpenCount = tunOpenCount
+        next.routingRevision = routingRevision
         return next
     }
 }
@@ -68,22 +75,29 @@ struct ActiveTunnelStore {
 }
 
 struct TunnelSwitchRequest: Codable, Sendable {
+    struct RoutingUpdate: Codable, Sendable {
+        let preferences: RoutingPreferences
+        let revision: String?
+    }
     let id: UUID
     let sessionID: UUID
     let expectedRevision: Int
     let endpoint: WARPEndpoint
     let automatic: Bool
     var measurementCacheCreatedAt: Date? = nil
+    var routing: RoutingUpdate? = nil
 
     func usesMeasurementCache(_ cache: NodeCache, runningCache: NodeCache?, account: WARPAccount, current: ActiveTunnelState) -> Bool {
         // A live measurement may recheck expired nodes from the cache used by this tunnel.
         measurementCacheCreatedAt == cache.createdAt && runningCache == cache
-            && endpoint.kind == current.endpoint.kind && cache.canExport(for: account, family: current.settings.addressFamily)
+            && endpoint.kind == current.endpoint.kind && endpoint.route?.layers == current.settings.activeLayers
+            && cache.canExport(for: account, family: current.settings.addressFamily)
     }
     func isConfirmed(by state: ActiveTunnelState) -> Bool {
         state.sessionID == sessionID && state.lastRequestID == id && state.revision > expectedRevision
             && state.endpoint == endpoint && state.automatic == automatic
-            && state.settings.tunnelProtocol == endpoint.kind && state.settings.addressFamily == endpoint.family
+            && endpoint.matches(state.settings)
+            && (routing.map { $0.preferences == state.settings.routing && $0.revision == state.routingRevision } ?? true)
     }
     func validate(current: ActiveTunnelState) throws {
         guard sessionID == current.sessionID, endpoint.isValid, endpoint.family == current.settings.addressFamily,
@@ -92,6 +106,14 @@ struct TunnelSwitchRequest: Codable, Sendable {
         }
         if current.lastRequestID == id, current.endpoint != endpoint || current.automatic != automatic {
             throw WARPError.message("切换请求与已完成的请求不一致。")
+        }
+        if let routing {
+            guard endpoint == current.endpoint, automatic == current.automatic,
+                  routing.revision.map(RoutingManifest.isDigest) ?? true,
+                  routing.preferences.mode == .split || routing.revision == nil,
+                  current.lastRequestID != id || isConfirmed(by: current) else {
+                throw WARPError.message("无效的路由切换请求。")
+            }
         }
     }
 }

@@ -8,6 +8,7 @@ struct ContentView: View {
     private var showSettings: Bool { legacyShowSettings || !path.isEmpty }
     @ScaledMetric(relativeTo: .caption) private var flagFontSize: CGFloat = 17
     @ScaledMetric(relativeTo: .caption) private var flagBaselineOffset: CGFloat = 2
+    @ScaledMetric(relativeTo: .footnote) private var menuGroupWidth: CGFloat = 276
     private let orange = Color(red: 1, green: 0.38, blue: 0.08)
     private let connectionCard = RoundedRectangle(cornerRadius: 28)
 
@@ -65,6 +66,7 @@ struct ContentView: View {
                     }
                 }
 
+                homeMenus
                 nodes
             }.padding(.horizontal, 22).padding(.top, 10).padding(.bottom, 22)
         }.id(model.settings.language).disabled(model.preparingApp || model.authorizingVPN).background(Color(.systemGroupedBackground))
@@ -87,26 +89,65 @@ struct ContentView: View {
             } message: { Text(model.errorMessage ?? "") }
     }
 
+    private var homeMenus: some View {
+        HStack(spacing: 0) {
+            Menu {
+                ForEach(RoutingMode.allCases) { mode in
+                    Button { model.selectRoutingMode(mode) } label: {
+                        if mode == model.settings.routing.mode { Label(t(mode.label), systemImage: "checkmark") }
+                        else { Text(t(mode.label)) }
+                    }
+                }
+            } label: {
+                capsuleMenu(t(model.settings.routing.mode.label))
+            }
+            .accessibilityLabel(t("路由模式"))
+            .accessibilityValue(t(model.settings.routing.mode.label))
+            .accessibilityIdentifier("homeRoutingPicker")
+            .frame(minWidth: 0, maxWidth: .infinity)
+
+            Menu {
+                ForEach(WARPProtocol.allCases) { kind in
+                    Button { model.selectProtocol(kind) } label: {
+                        if kind == model.settings.tunnelProtocol { Label(kind.label, systemImage: "checkmark") }
+                        else { Text(kind.label) }
+                    }
+                }
+            } label: {
+                capsuleMenu(model.settings.tunnelProtocol.label)
+            }
+            .accessibilityLabel(t("隧道协议"))
+            .accessibilityValue(model.settings.tunnelProtocol.label)
+            .accessibilityIdentifier("homeProtocolPicker")
+            .frame(minWidth: 0, maxWidth: .infinity)
+        }
+        .frame(maxWidth: menuGroupWidth)
+        .disabled(!model.canChangeProtocol)
+    }
+
+    private func capsuleMenu(_ current: String) -> some View {
+        HStack(spacing: 6) {
+            Text(current).lineLimit(1).minimumScaleFactor(0.6).allowsTightening(true)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.caption2.weight(.semibold))
+                .accessibilityHidden(true)
+        }
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(orange)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 9)
+        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+    }
+
     private var connectionInfo: some View {
         HStack {
             if model.connected {
-                if let location = model.connectionLocation {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        countryText(location)
-                        Text(t("数据中心: \(location.colo)"))
-                    }
-                    .lineLimit(1).minimumScaleFactor(0.65)
-                    .layoutPriority(1)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(location.localizedLabel(in: model.settings.language))
-                    .accessibilityIdentifier("connectionLocation")
-                } else {
-                    Text(t("连接位置暂不可用"))
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                        .accessibilityIdentifier("connectionLocation")
+                connectedLocation
+                Spacer(minLength: 8)
+                HStack(spacing: 5) {
+                    Image(systemName: "timer").accessibilityHidden(true)
+                    latencyValue(model.connectionLatency, identifier: "connectionLatency")
                 }
-                Spacer(minLength: 4)
-                latencyValue(model.connectionLatency, identifier: "connectionLatency")
             } else {
                 Label(model.selected.kind.detail, systemImage: "lock.shield")
                 Spacer()
@@ -115,10 +156,25 @@ struct ContentView: View {
         }.font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func countryText(_ location: ConnectionLocation) -> Text {
-        let parts = t("国家: \(location.flag)").components(separatedBy: location.flag)
-        return Text(verbatim: parts[0]) + Text(verbatim: location.flag).font(.system(size: flagFontSize))
-            .baselineOffset(-flagBaselineOffset) + Text(verbatim: parts.dropFirst().joined(separator: location.flag))
+    private var connectedLocation: some View {
+        let location = model.connectionLocation
+        return HStack(spacing: 12) {
+            if let location {
+                Text(verbatim: location.flag)
+                    .font(.system(size: flagFontSize))
+                    .offset(y: flagBaselineOffset)
+            } else {
+                Image(systemName: "flag")
+            }
+            HStack(spacing: 5) {
+                Image(systemName: "server.rack")
+                Text(verbatim: location?.colo ?? "—").monospacedDigit()
+            }
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(location?.localizedLabel(in: model.settings.language) ?? t("连接位置暂不可用"))
+        .accessibilityIdentifier("connectionLocation")
     }
 
     private var preparation: some View {

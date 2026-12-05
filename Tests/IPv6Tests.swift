@@ -33,7 +33,7 @@ final class IPv6Tests: XCTestCase {
     }
 
     func testIPv6CatalogFiltersCachedAndRegisteredIPv4ForAllProtocols() throws {
-        for kind in WARPProtocol.allCases {
+        for kind in WARPProtocol.singleHopCases {
             var value = account(kind)
             value.endpoints = [WARPEndpoint(host: kind == .masque ? "2606:4700:103::9" : "2606:4700:d0::9", port: kind == .masque ? 443 : 2408, kind: kind)] + WARPEndpoint.fixtures(for: kind)
             let candidates = EndpointCatalog.candidates(account: value, family: .ipv6)
@@ -46,7 +46,7 @@ final class IPv6Tests: XCTestCase {
 
     func testActualSDKAcceptsIPv6WGAndAWGAndMASQUEWithDualStackTraffic() throws {
         try CoreRuntime.setup(isExtension: false, family: .ipv6)
-        for kind in WARPProtocol.allCases {
+        for kind in WARPProtocol.singleHopCases {
             let value = account(kind)
             let nodes = Array(EndpointCatalog.candidates(account: value, family: .ipv6).prefix(2))
             for tunnel in [false, true] {

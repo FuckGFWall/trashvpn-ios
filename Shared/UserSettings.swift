@@ -28,10 +28,12 @@ struct UserSettings: Codable, Equatable, Sendable {
         var speedConsistency: Double { switch self { case .low: return 0.4; case .medium: return 0.55; case .high: return 0.7 } }
         var maximumRounds: Int { minimumRounds + 2 }
     }
-    static let defaultCacheDays = 7
+    static let defaultCacheDays = 1
     static let validCacheDays = 1...36_500
     static let secondsPerDay: TimeInterval = 86_400
     var tunnelProtocol: WARPProtocol = .awg
+    var warpLayers = WARPLayers()
+    var routing = RoutingPreferences()
     var theme: Theme = .system
     var language: AppLanguage = AppLanguage.system.resolved
     var addressFamily: IPAddressFamily = .ipv4
@@ -47,13 +49,15 @@ struct UserSettings: Codable, Equatable, Sendable {
     init() {}
     enum CodingKeys: String, CodingKey {
         case tunnelProtocol, theme, language, addressFamily, mtu, customDNS, dnsLeakProtection, doNotSetDNS, strength, cacheDays, cacheNeverExpires, probeTimeout
-        case autoConnectAfterOptimization
+        case autoConnectAfterOptimization, warpLayers, routing
     }
     private enum LegacyCodingKeys: String, CodingKey { case cacheHours }
     init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
         tunnelProtocol = try c.decodeIfPresent(WARPProtocol.self, forKey: .tunnelProtocol) ?? tunnelProtocol
+        warpLayers = try c.decodeIfPresent(WARPLayers.self, forKey: .warpLayers) ?? warpLayers
+        routing = try c.decodeIfPresent(RoutingPreferences.self, forKey: .routing) ?? routing
         theme = try c.decodeIfPresent(Theme.self, forKey: .theme) ?? theme
         language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
         addressFamily = try c.decodeIfPresent(IPAddressFamily.self, forKey: .addressFamily) ?? addressFamily
@@ -76,6 +80,14 @@ struct UserSettings: Codable, Equatable, Sendable {
         }
     }
     var effectiveMTU: Int { mtu == 0 ? 1280 : mtu }
+    var activeLayers: WARPLayers? { tunnelProtocol == .wwarp ? warpLayers : nil }
+    var protocolKey: String { tunnelProtocol.storageKey(layers: activeLayers) }
+    var connectionSettings: Self {
+        guard activeLayers != nil else { return self }
+        var value = self
+        value.addressFamily = .ipv4
+        return value
+    }
     var cacheDurationLabel: String { cacheDurationText.source }
     var cacheDurationText: LocalizedText {
         if cacheNeverExpires { return "永不过期" }
@@ -132,8 +144,9 @@ struct UserSettings: Codable, Equatable, Sendable {
 
     /// Preference-only changes do not invalidate measured nodes or move their original timestamp.
     var measurementFingerprint: String {
-        let components = ["warp-trace-v4", addressFamily.rawValue, String(effectiveMTU), doNotSetDNS ? "system-dns" : ((try? dnsServers().joined(separator: ",")) ?? customDNS),
+        var components = ["warp-trace-v4", connectionSettings.addressFamily.rawValue, String(effectiveMTU), doNotSetDNS ? "system-dns" : ((try? dnsServers().joined(separator: ",")) ?? customDNS),
             String(dnsLeakProtection), String(doNotSetDNS), strength.rawValue, String(probeTimeout)]
+        if let activeLayers { components.append(activeLayers.id) }
         return SHA256.hash(data: Data(components.joined(separator: "|").utf8)).map { String(format: "%02x", $0) }.joined()
     }
     var supportsLegacyCache: Bool {

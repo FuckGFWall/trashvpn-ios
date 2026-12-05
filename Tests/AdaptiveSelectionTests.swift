@@ -5,7 +5,7 @@ import XCTest
 final class AdaptiveSelectionTests: XCTestCase {
     func testProtocolPoolsAndTierBudgets() {
         for tier in UserSettings.Strength.allCases {
-            for kind in WARPProtocol.allCases {
+            for kind in WARPProtocol.singleHopCases {
                 for family in IPAddressFamily.allCases {
                     let plan = EndpointCatalog.candidates(account: .make(kind: kind), family: family, strength: tier)
                     XCTAssertEqual(plan.count, tier.candidates)
@@ -119,7 +119,8 @@ final class AdaptiveSelectionTests: XCTestCase {
         var account = WARPAccount.make(kind: .wg)
         account.id = "test"; account.token = "test"; account.ipv4 = "172.16.0.2"
         account.state = .registered; account.peerPublicKey = WARPConfiguration.peerKey
-        let settings = UserSettings(), first = Date(timeIntervalSince1970: 1_790_000_000)
+        var settings = UserSettings(); settings.cacheDays = 7
+        let first = Date(timeIntervalSince1970: 1_790_000_000)
         let old = ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: [20, 21, 22, 24], testedAt: first, qualityVersion: 4)
         let previous = try NodeCache(account: account, results: [old], now: first, settings: settings)
         let later = first.addingTimeInterval(86_400)

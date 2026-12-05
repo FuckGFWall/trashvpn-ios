@@ -5,7 +5,8 @@ enum TunnelNetworkSettings {
     static func make(endpoint: WARPEndpoint, mtu: Int, dnsAddress: String, preferences: UserSettings = UserSettings(),
         systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = []) throws -> NEPacketTunnelNetworkSettings {
         guard endpoint.isValid, additionalEndpoints.allSatisfy(\.isValid) else { throw WARPError.message("无效的隧道端点。") }
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: endpoint.host)
+        let transport = endpoint.transportEndpoint
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: transport.host)
         settings.mtu = NSNumber(value: mtu)
         let v4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.252"])
         // Two half-routes cover the Internet without making this interface the DNS default.
@@ -20,7 +21,7 @@ enum TunnelNetworkSettings {
         // Binding a socket to the physical interface alone does not avoid iOS route recursion.
         // Exclude only the outer server, using the correct address family and host prefix.
         var seen = Set<String>()
-        for server in [endpoint] + additionalEndpoints where seen.insert(server.host).inserted {
+        for server in ([endpoint] + additionalEndpoints).map(\.transportEndpoint) where seen.insert(server.host).inserted {
             if server.family == .ipv6 {
                 var routes = v6.excludedRoutes ?? []
                 routes.append(NEIPv6Route(destinationAddress: server.host, networkPrefixLength: 128)); v6.excludedRoutes = routes
@@ -30,7 +31,7 @@ enum TunnelNetworkSettings {
             }
         }
         if preferences.doNotSetDNS {
-            for server in Set(systemDNS) where server != endpoint.host {
+            for server in Set(systemDNS) where !seen.contains(server) {
                 if IPAddressFamily.ipv4.contains(server) {
                     var routes = v4.excludedRoutes ?? []
                     routes.append(NEIPv4Route(destinationAddress: server, subnetMask: "255.255.255.255")); v4.excludedRoutes = routes

@@ -19,6 +19,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var runningCache: NodeCache?
     private var runningConfiguration = ""
     private let runtimeStore = ActiveTunnelStore()
+    private let routingStore = RoutingRuleStore()
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         queue.async { [self] in
@@ -26,20 +27,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 signal(SIGPIPE, SIG_IGN)
                 Diagnostics.reset("tunnel")
                 guard let config = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
-                      let host = config["host"] as? String, let port = config["port"] as? Int,
-                      let kind = WARPProtocol(rawValue: config["kind"] as? String ?? "wg"),
+                      let endpoint = WARPEndpoint.fromProviderConfiguration(config),
                       let family = IPAddressFamily(rawValue: config["family"] as? String ?? "ipv4") else {
                     throw WARPError.message("缺少节点配置。")
                 }
-                let endpoint = WARPEndpoint(host: host, port: port, kind: kind)
+                let kind = endpoint.kind
                 var preferences = UserSettings(); preferences.addressFamily = family; preferences.tunnelProtocol = kind
                 if let data = config["settings"] as? Data { preferences = try JSONDecoder().decode(UserSettings.self, from: data).validated() }
-                guard preferences.addressFamily == family, preferences.tunnelProtocol == kind else { throw WARPError.message("隧道设置与节点不匹配。") }
+                guard preferences.addressFamily == family, endpoint.matches(preferences) else { throw WARPError.message("隧道设置与节点不匹配。") }
+                let latest = try? UserSettings.load()
+                if let latest { preferences.routing = latest.routing }
                 self.preferences = preferences
                 physicalDNS = TunnelNetworkSettings.parseSystemDNS(ClashSystemResolverLines())
-                let cachePolicy = preferences.withCachePolicy(from: try? UserSettings.load())
-                guard endpoint.isValid, endpoint.family == family, let account = try KeychainAccountStore().load(kind), account.isRegistered,
-                      let cache = try NodeCacheStore().load(kind, family: family), cache.isValid(for: account, now: Date(), family: family, settings: cachePolicy),
+                let cachePolicy = preferences.withCachePolicy(from: latest)
+                guard let account = try KeychainAccountStore().load(kind), account.isRegistered,
+                      let cache = try NodeCacheStore().load(for: preferences), cache.isValid(for: account, now: Date(), family: family, settings: cachePolicy),
                       cache.results.contains(where: { $0.endpoint == endpoint }) else {
                     throw WARPError.message("注册身份或节点缓存无效，请打开应用自动更新。")
                 }
@@ -57,14 +59,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 var error: NSError?
                 guard let service = ClashNewService(platform, &error) else { throw error ?? WARPError.message("内核创建失败") }
                 core = service
-                let content = try WARPConfiguration.render(endpoints: [endpoint], selected: endpoint,
-                    account: account, tunnel: true, family: family, settings: preferences)
+                var routing = preferences.routing.mode == .split ? try? routingStore.current(region: preferences.routing.region) : nil
+                var content = try WARPConfiguration.render(endpoints: [endpoint], selected: endpoint,
+                    account: account, tunnel: true, family: family, settings: preferences, routing: routing)
+                if routing != nil, !ClashCheckConfig(content, &error) {
+                    Diagnostics.record("split routing unavailable: \(error?.localizedDescription ?? "invalid configuration")", process: "tunnel")
+                    routing = nil
+                    content = try WARPConfiguration.render(endpoints: [endpoint], selected: endpoint,
+                        account: account, tunnel: true, family: family, settings: preferences)
+                }
                 try service.start(content)
                 started = Date()
                 runningConfiguration = content
                 var state = ActiveTunnelState(sessionID: (config["sessionID"] as? String).flatMap(UUID.init(uuidString:)) ?? UUID(),
                     startedAt: started!, endpoint: endpoint, settings: preferences, automatic: config["automatic"] as? Bool ?? true)
                 state.tunOpenCount = tunOpenCount
+                state.routingRevision = routing?.revision
                 try runtimeStore.save(state)
                 runtimeState = state
                 runningCache = cache
@@ -91,7 +101,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         appliedMTU = Int(options.getMTU())
         tunDNSAddress = try options.getDNSServerAddress().value
         tunOpenCount += 1
-        installedOuterHosts = [selected.host]
+        installedOuterHosts = [selected.transportEndpoint.host]
         let made = PacketFlowBridge(packetFlow: packetFlow, maxPendingPackets: 256, maxPendingBytes: 512 * 1024,
             logLine: { Diagnostics.record($0, process: "tunnel") }) { [weak self] error in
                 self?.cancelTunnelWithError(error)
@@ -159,19 +169,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         try request.validate(current: previous)
         if previous.lastRequestID == request.id { return previous }
         let target = request.endpoint
-        let nextPreferences = preferences.forProtocol(target.kind).withCachePolicy(from: try? UserSettings.load())
-        guard let account = try KeychainAccountStore().load(target.kind),
-              let cache = try NodeCacheStore().load(target.kind, family: nextPreferences.addressFamily),
-              request.usesMeasurementCache(cache, runningCache: runningCache, account: account, current: previous)
-                || cache.isValid(for: account, now: Date(), family: nextPreferences.addressFamily, settings: nextPreferences),
+        var nextPreferences = preferences.forProtocol(target.kind).withCachePolicy(from: try? UserSettings.load())
+        if let layers = target.route?.layers { nextPreferences.warpLayers = layers }
+        if let routing = request.routing { nextPreferences.routing = routing.preferences }
+        guard let account = try KeychainAccountStore().load(target.kind) else {
+            throw WARPError.message("目标协议或节点缓存已失效，请断开 VPN 后重新优选。")
+        }
+        let cache = try request.routing == nil ? NodeCacheStore().load(for: nextPreferences) : runningCache
+        guard let cache,
+              (request.routing != nil && cache.canExport(for: account, family: nextPreferences.addressFamily))
+              || request.usesMeasurementCache(cache, runningCache: runningCache, account: account, current: previous)
+              || cache.isValid(for: account, now: Date(), family: nextPreferences.addressFamily, settings: nextPreferences),
               cache.results.contains(where: { $0.endpoint == target }) else {
             throw WARPError.message("目标协议或节点缓存已失效，请断开 VPN 后重新优选。")
         }
-        let next = previous.selecting(target, automatic: request.automatic, requestID: request.id, settings: nextPreferences)
-        if target != previous.endpoint {
+        let revision = request.routing == nil ? previous.routingRevision : request.routing?.revision
+        let routing = try revision.map { try routingStore.snapshot(region: nextPreferences.routing.region, revision: $0) }
+        var next = previous.selecting(target, automatic: request.automatic, requestID: request.id, settings: nextPreferences)
+        next.routingRevision = routing?.revision
+        let rulesChanged = next.routingRevision != previous.routingRevision
+            || next.routingRevision != nil && next.settings.routing.region != previous.settings.routing.region
+        if target != previous.endpoint || rulesChanged {
             let oldContent = runningConfiguration
             let content = try WARPConfiguration.render(endpoints: [target], selected: target, account: account,
-                tunnel: true, family: nextPreferences.addressFamily, settings: nextPreferences)
+                tunnel: true, family: nextPreferences.addressFamily, settings: nextPreferences, routing: routing)
             let transaction = TunnelSwitchTransaction(
                 installUnionRoutes: { try self.installRoutes(previous.endpoint, additional: [target]) },
                 closeConnections: {
@@ -204,7 +225,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func installRoutes(_ endpoint: WARPEndpoint, additional: [WARPEndpoint] = []) throws {
         guard let appliedMTU else { throw WARPError.message("隧道网络设置尚未就绪。") }
-        let hosts = Set(([endpoint] + additional).map(\.host))
+        let hosts = Set(([endpoint] + additional).map { $0.transportEndpoint.host })
         guard hosts != installedOuterHosts else { return }
         let settings = try TunnelNetworkSettings.make(endpoint: endpoint, mtu: appliedMTU, dnsAddress: tunDNSAddress,
             preferences: preferences, systemDNS: physicalDNS, additionalEndpoints: additional)

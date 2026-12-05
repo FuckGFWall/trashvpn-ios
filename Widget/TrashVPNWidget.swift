@@ -1,3 +1,4 @@
+import AppIntents
 import SwiftUI
 import WidgetKit
 
@@ -31,25 +32,36 @@ struct VPNWidgetView: View {
 
     var body: some View {
         if #available(iOSApplicationExtension 17.0, *) {
-            content.containerBackground(for: .widget) { Color(.secondarySystemGroupedBackground) }
+            layout {
+                Button(intent: ToggleVPNIntent(connect: !entry.connected)) { powerButton }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(action.localized(in: entry.language))
+            }
+            .containerBackground(for: .widget) { Color(.secondarySystemGroupedBackground) }
         } else {
-            content.background(Color(.secondarySystemGroupedBackground))
+            layout { powerButton.accessibilityHidden(true) }
+                .background(Color(.secondarySystemGroupedBackground))
+                .widgetURL((entry.connected ? VPNWidgetAction.disconnect : .connect).url)
         }
     }
 
-    private var content: some View {
+    private var action: LocalizedText { entry.connected ? "断开连接" : "连接 WARP" }
+
+    private var powerButton: some View {
+        ConnectionPowerButton(status: entry.connected ? .connected : .disconnected, diameter: 74)
+            .contentShape(Rectangle())
+    }
+
+    private func layout<Power: View>(@ViewBuilder power: () -> Power) -> some View {
         let status: LocalizedText = entry.connected ? "已连接" : "未连接"
         return VStack(spacing: 5) {
-            ConnectionPowerButton(status: entry.connected ? .connected : .disconnected, diameter: 63)
-                .accessibilityHidden(true)
+            power()
             Text(status.localized(in: entry.language))
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(entry.connected ? ConnectionPowerButton.orange : Color.primary)
                 .lineLimit(1).minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityElement(children: .combine)
-        .widgetURL((entry.connected ? VPNWidgetAction.disconnect : .connect).url)
     }
 }
 

@@ -51,7 +51,7 @@ final class NodeQualityTests: XCTestCase {
     }
     func testEachWaveHasIndependentFixedDestinationListenersAndNoVPN() throws {
         try CoreRuntime.setup(isExtension: false)
-        for kind in WARPProtocol.allCases {
+        for kind in WARPProtocol.singleHopCases {
             var id = WARPAccount.make(kind: kind); id.id = "test"; id.token = "test"; id.ipv4 = "172.16.0.2"; id.state = .registered; id.peerPublicKey = WARPConfiguration.peerKey
             if kind == .masque { id.peerPublicKey = WARPConfiguration.masquePeerPEM }
             let nodes = Array(WARPEndpoint.fixtures(for: kind).prefix(2))

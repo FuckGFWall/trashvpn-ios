@@ -1,10 +1,16 @@
 import CryptoKit
 import Foundation
+import Network
 import Security
 
 struct WARPAccount: Codable, Equatable, Sendable {
     enum State: String, Codable { case created, enrolling, registered }
-    let kind: WARPProtocol
+    // Only the double-hop account contains a second credential, stored in the same keychain entry.
+    indirect enum Outer: Codable, Equatable, Sendable {
+        case carrier(WARPAccount)
+        var identity: WARPAccount { switch self { case .carrier(let account): return account } }
+    }
+    private(set) var kind: WARPProtocol
     var id: String
     var token: String
     let privateKey: String
@@ -16,12 +22,30 @@ struct WARPAccount: Codable, Equatable, Sendable {
     var endpoints: [WARPEndpoint]
     var state: State
     let createdAt: Date
+    var outer: Outer? = nil
 
     var fingerprint: String {
-        SHA256.hash(data: Data("\(kind.rawValue):\(id):\(publicKey)".utf8)).map { String(format: "%02x", $0) }.joined()
+        var value = "\(kind.rawValue):\(id):\(publicKey)"
+        if kind == .wwarp, let carrier = outer?.identity { value += ":\(carrier.id):\(carrier.publicKey)" }
+        return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    var hasDeviceRegistration: Bool {
+        state == .registered && !id.isEmpty && !token.isEmpty && !peerPublicKey.isEmpty && !ipv4.isEmpty
     }
     var isRegistered: Bool {
-        state == .registered && !id.isEmpty && !token.isEmpty && !peerPublicKey.isEmpty && !ipv4.isEmpty
+        guard hasDeviceRegistration else { return false }
+        if kind != .wwarp { return outer == nil }
+        guard let carrier = outer?.identity, carrier.kind == .wg, carrier.outer == nil,
+              carrier.id != id, carrier.publicKey != publicKey, carrier.privateKey != privateKey else { return false }
+        return carrier.hasDeviceRegistration && IPv4Address(ipv4) != nil && IPv4Address(carrier.ipv4) != nil
+    }
+
+    func identity(for layer: WARPLayerProtocol) -> Self {
+        var value = self
+        value.kind = layer.kind
+        value.outer = nil
+        value.endpoints = endpoints.map { WARPEndpoint(host: $0.host, port: $0.port, kind: layer.kind) }
+        return value
     }
 
     static func make(kind: WARPProtocol, now: Date = Date()) -> WARPAccount {

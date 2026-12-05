@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 
 protocol WARPRegistering: Sendable {
     func ensureRegistered(kind: WARPProtocol, existing: WARPAccount?,
@@ -27,10 +28,32 @@ struct WARPRegistration: WARPRegistering {
     func ensureRegistered(kind: WARPProtocol, existing: WARPAccount?,
         checkpoint: @escaping @Sendable (WARPAccount) throws -> Void,
         progress: @escaping @Sendable (PreparationProgress) async -> Void = { _ in }) async throws -> WARPAccount {
+        guard existing == nil || existing?.kind == kind else { throw WARPError.message("注册协议不匹配。") }
         if let existing, existing.isRegistered {
             await progress(.init(stage: .registered, fraction: PreparationProgress.registrationMilestone, title: "注册身份已就绪", detail: "复用已注册的 \(kind.label) 身份"))
             return existing
         }
+        guard kind == .wwarp else {
+            return try await registerDevice(kind: kind, existing: existing, checkpoint: checkpoint, progress: progress)
+        }
+        let inner = existing ?? .make(kind: .wwarp)
+        let outer = try await registerDevice(kind: .wg, existing: inner.outer?.identity, checkpoint: { carrier in
+            var partial = inner
+            partial.outer = .carrier(carrier)
+            try checkpoint(partial)
+        }, progress: { update in await progress(update.forLayer(outer: true)) })
+        var partial = inner
+        partial.outer = .carrier(outer)
+        let complete = try await registerDevice(kind: .wwarp, existing: partial, checkpoint: checkpoint,
+            progress: { update in await progress(update.forLayer(outer: false)) })
+        guard complete.isRegistered else { throw WARPError.message("WARP-in-WARP 需要两个独立的有效注册身份。") }
+        return complete
+    }
+
+    private func registerDevice(kind: WARPProtocol, existing: WARPAccount?,
+        checkpoint: @escaping @Sendable (WARPAccount) throws -> Void,
+        progress: @escaping @Sendable (PreparationProgress) async -> Void) async throws -> WARPAccount {
+        if let existing, existing.hasDeviceRegistration { return existing }
         await progress(.init(stage: .credentials, fraction: 0.06, title: existing == nil ? "生成本机密钥" : "恢复未完成的注册", detail: "密钥只保存在本机共享钥匙串"))
         var account = existing ?? .make(kind: kind)
         guard account.kind == kind else { throw WARPError.message("注册协议不匹配。") }
@@ -72,7 +95,7 @@ struct WARPRegistration: WARPRegistering {
             let encoded = try WARPConfiguration.normalizePublicKey(account.peerPublicKey)
             validPeer = Data(base64Encoded: encoded).flatMap { try? P256.Signing.PublicKey(derRepresentation: $0) } != nil
         } else { validPeer = Data(base64Encoded: account.peerPublicKey)?.count == 32 }
-        guard validPeer, WARPEndpoint(host: account.ipv4, port: 1, kind: kind).isValid else {
+        guard validPeer, IPv4Address(account.ipv4) != nil else {
             throw WARPError.message("Cloudflare 未返回有效的 \(kind.label) 对端身份，注册尚未完成。")
         }
         account.state = .registered
@@ -128,7 +151,7 @@ struct WARPRegistration: WARPRegistering {
                 if let endpoint = peer["endpoint"] as? [String: Any] {
                     let parsed = ["v4", "v6"].compactMap { key -> WARPEndpoint? in
                         guard let address = endpoint[key] as? String else { return nil }
-                        return WARPEndpoint.parse(address, kind: account.kind)
+                        return WARPEndpoint.parse(address, kind: account.kind == .wwarp ? .wg : account.kind)
                     }
                     if !parsed.isEmpty { account.endpoints = parsed }
                 }

@@ -87,6 +87,49 @@ final class WARPRegistrationTests: XCTestCase {
         XCTAssertEqual(account.id, "mock-device")
     }
 
+    func testWARPInWARPResumesInnerEnrollmentAndReusesBothDevices() async throws {
+        let store = MemoryAccounts()
+        let progress = ProgressRecorder()
+        var requests: [String] = []
+        RegistrationURLProtocol.handler = { [self] request in
+            if request.httpMethod == "POST" {
+                let id = requests.isEmpty ? "outer" : "inner"
+                requests.append(id)
+                var body = try XCTUnwrap(JSONSerialization.jsonObject(with: response(kind: .wg)) as? [String: Any])
+                body["id"] = id
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            }
+            let id = try XCTUnwrap(request.url?.lastPathComponent)
+            requests.append("patch-" + id)
+            if id == "inner", requests.count == 4 { return (503, Data()) }
+            return (200, try response(kind: .wg, identity: false))
+        }
+        let registration = registrar()
+        do {
+            _ = try await registration.ensureRegistered(kind: .wwarp, existing: nil,
+                checkpoint: { try store.save($0) }, progress: { await progress.append($0) })
+            XCTFail("inner enrollment should have failed")
+        } catch {}
+        let pending = try XCTUnwrap(store.load(.wwarp))
+        XCTAssertEqual(pending.id, "inner")
+        XCTAssertEqual(pending.state, .enrolling)
+        XCTAssertTrue(pending.outer?.identity.isRegistered == true)
+        XCTAssertFalse(pending.isRegistered)
+        let completed = try await registration.ensureRegistered(kind: .wwarp, existing: pending) { try store.save($0) }
+        XCTAssertTrue(completed.isRegistered)
+        XCTAssertEqual(completed.privateKey, pending.privateKey)
+        XCTAssertNotEqual(completed.privateKey, completed.outer?.identity.privateKey)
+        XCTAssertEqual(completed.outer, pending.outer)
+        let reused = try await registration.ensureRegistered(kind: .wwarp, existing: completed) { try store.save($0) }
+        XCTAssertEqual(reused, completed)
+        XCTAssertEqual(requests, ["outer", "patch-outer", "inner", "patch-inner", "patch-inner"])
+        XCTAssertNil(try store.load(.wg))
+        let stages = await progress.values
+        XCTAssertEqual(stages.map(\.stage), [.outerCredentials, .outerRegistering, .outerEnrolling, .outerValidating,
+            .outerRegistered, .credentials, .registering, .enrolling])
+        XCTAssertEqual(stages.map(\.fraction), stages.map(\.fraction).sorted())
+    }
+
     func testRegisteredAccountDoesNotPerformAnyHTTPRequest() async throws {
         let store = MemoryAccounts()
         RegistrationURLProtocol.handler = { [self] _ in (200, try response(kind: .wg)) }

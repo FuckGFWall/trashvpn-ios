@@ -70,12 +70,12 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(saved.isValid(for: account(), now: now.addingTimeInterval(12 * 86_400 - 1), settings: extended))
         XCTAssertFalse(saved.isValid(for: account(), now: now.addingTimeInterval(12 * 86_400), settings: extended))
         XCTAssertEqual(saved.expiry(settings: extended), now.addingTimeInterval(12 * 86_400))
-        XCTAssertEqual(saved.createdAt, now); XCTAssertEqual(saved.expiresAt, now.addingTimeInterval(7 * 86_400))
-        XCTAssertFalse(saved.isValid(for: account(), now: now.addingTimeInterval(7 * 86_400), settings: initial))
+        XCTAssertEqual(saved.createdAt, now); XCTAssertEqual(saved.expiresAt, now.addingTimeInterval(86_400))
+        XCTAssertFalse(saved.isValid(for: account(), now: now.addingTimeInterval(86_400), settings: initial))
     }
 
     func testLegacyCacheSettingsAndStoredExpiryMigrateWithoutLosingNodes() throws {
-        for (hours, days) in [(0, 7), (6, 7), (12, 1), (24, 1), (48, 2)] {
+        for (hours, days) in [(0, 1), (6, 1), (12, 1), (24, 1), (48, 2)] {
             let data = Data("{\"cacheHours\":\(hours)}".utf8)
             let restored = try JSONDecoder().decode(UserSettings.self, from: data)
             XCTAssertEqual(restored.cacheDays, days)
@@ -84,9 +84,9 @@ final class SettingsTests: XCTestCase {
         var settings = UserSettings()
         XCTAssertFalse(settings.autoConnectAfterOptimization)
         XCTAssertFalse(try JSONDecoder().decode(UserSettings.self, from: Data("{}".utf8)).autoConnectAfterOptimization)
-        XCTAssertEqual(settings.cacheDays, 7)
+        XCTAssertEqual(settings.cacheDays, 1)
         XCTAssertFalse(settings.cacheNeverExpires)
-        XCTAssertEqual(settings.cacheLifetime, 7 * 86_400)
+        XCTAssertEqual(settings.cacheLifetime, 86_400)
         settings.cacheDays = 13
         settings.cacheNeverExpires = true
         var restored = try JSONDecoder().decode(UserSettings.self, from: JSONEncoder().encode(settings))
@@ -145,7 +145,7 @@ final class SettingsTests: XCTestCase {
     func testActualSDKAcceptsCustomDNSAndMTUForAllProtocols() throws {
         for family in IPAddressFamily.allCases {
             try CoreRuntime.setup(isExtension: false, family: family)
-            for kind in WARPProtocol.allCases {
+            for kind in WARPProtocol.singleHopCases {
                 var value = UserSettings(); value.addressFamily = family; value.mtu = 1400
                 value.customDNS = "https://dns.google/dns-query\ntls://1.1.1.1"
                 let object = try config(value, kind: kind)

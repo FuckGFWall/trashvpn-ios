@@ -52,7 +52,7 @@ struct FailingOptimizer: NodeOptimizing {
 
 final class NodePreparationTests: XCTestCase {
     private let start = Date(timeIntervalSince1970: 1_790_000_000)
-    private let defaultTTL: TimeInterval = 7 * 86_400
+    private let defaultTTL: TimeInterval = 86_400
     private let accounts = MemoryAccounts()
     private let caches = MemoryCaches()
     private let registration = MockRegistration()
@@ -73,7 +73,7 @@ final class NodePreparationTests: XCTestCase {
         XCTAssertEqual(registrations, 1); XCTAssertEqual(scans, 1)
     }
 
-    func testExactSevenDayBoundaryRescansWithoutReregistering() async throws {
+    func testExactOneDayBoundaryRescansWithoutReregistering() async throws {
         _ = try await service(at: start).prepare(kind: .awg) { _ in }
         let fresh = try await service(at: start.addingTimeInterval(defaultTTL - 1)).prepare(kind: .awg) { _ in }
         XCTAssertTrue(fresh.reusedCache)
@@ -86,7 +86,7 @@ final class NodePreparationTests: XCTestCase {
 
     func testProtocolCachesAndIdentitiesAreIndependent() async throws {
         var fingerprints = Set<String>()
-        for kind in WARPProtocol.allCases {
+        for kind in WARPProtocol.singleHopCases {
             let ready = try await service(at: start).prepare(kind: kind) { _ in }
             XCTAssertEqual(ready.cache.kind, kind)
             XCTAssertTrue(ready.cache.results.allSatisfy { $0.endpoint.kind == kind })
