@@ -4,6 +4,8 @@ import SwiftUI
 struct ConnectionPowerButton: View {
     let status: NEVPNStatus
     private let scale: CGFloat
+    private let powerIconWeight: Font.Weight
+    private let showsPowerIcon: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var level: CGFloat
@@ -15,9 +17,11 @@ struct ConnectionPowerButton: View {
     static let orange = Color(red: 1, green: 0.38, blue: 0.08)
     private var orange: Color { Self.orange }
 
-    init(status: NEVPNStatus, diameter: CGFloat = 116) {
+    init(status: NEVPNStatus, diameter: CGFloat = 116, powerIconWeight: Font.Weight = .light, showsPowerIcon: Bool = true) {
         self.status = status
         scale = diameter / 140
+        self.powerIconWeight = powerIconWeight
+        self.showsPowerIcon = showsPowerIcon
         let fill = Self.restingFill(for: status)
         _level = State(initialValue: fill.level)
         _ringWarmth = State(initialValue: fill.warmth)
@@ -42,7 +46,8 @@ struct ConnectionPowerButton: View {
                             .fill(LinearGradient(colors: [Color(red: 1, green: 0.58, blue: 0.18), orange], startPoint: .topLeading, endPoint: .bottomTrailing))
                     }
                 }.clipShape(Circle())
-                Image(systemName: "power").font(.system(size: 55 * scale, weight: .light)).foregroundStyle(.white)
+                Image(systemName: "power").font(.system(size: 55 * scale, weight: powerIconWeight)).foregroundStyle(.white)
+                    .opacity(showsPowerIcon ? 1 : 0)
             }.frame(width: 140 * scale, height: 140 * scale)
                 .shadow(color: orange.opacity(0.23 * ringWarmth), radius: 18 * scale, y: 9 * scale)
                 .shadow(color: Color.black.opacity(0.07 * (1 - ringWarmth)), radius: 18 * scale, y: 9 * scale)

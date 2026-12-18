@@ -26,9 +26,14 @@ enum VPNWidgetAction: String {
 }
 
 enum VPNWidgetState {
+    enum ConnectionStatus: Equatable {
+        case disconnected, connecting(until: Date), connected
+    }
+
     static let group = "group.com.leo.TrashVPN"
     static let kind = "TrashVPNConnection"
     private static let verifiedFilename = "widget-verified-session"
+    private static let connectingFilename = "widget-connecting-until"
     private static var directory: URL? { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) }
     private static var linkTokenURL: URL? { directory?.appendingPathComponent("widget-link-token") }
 
@@ -54,6 +59,32 @@ enum VPNWidgetState {
               let runtime = try? JSONDecoder().decode(RuntimeSession.self, from: active),
               let verified = try? String(contentsOf: directory.appendingPathComponent(verifiedFilename), encoding: .utf8) else { return false }
         return UUID(uuidString: verified) == runtime.sessionID
+    }
+
+    static func connectionStatus(in directory: URL? = directory, now: Date = Date()) -> ConnectionStatus {
+        if isConnected(in: directory) { return .connected }
+        guard let url = directory?.appendingPathComponent(connectingFilename),
+              let value = try? String(contentsOf: url, encoding: .utf8), let seconds = Double(value), seconds.isFinite else {
+            return .disconnected
+        }
+        let deadline = Date(timeIntervalSinceReferenceDate: seconds)
+        return deadline > now ? .connecting(until: deadline) : .disconnected
+    }
+
+    static func beginConnecting() {
+        guard let url = directory?.appendingPathComponent(connectingFilename) else { return }
+        let deadline = Date().addingTimeInterval(120)
+        do {
+            try Data(String(deadline.timeIntervalSinceReferenceDate).utf8)
+                .write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch { return }
+        reload()
+    }
+
+    static func endConnecting() {
+        guard let url = directory?.appendingPathComponent(connectingFilename) else { return }
+        do { try FileManager.default.removeItem(at: url) } catch { return }
+        if !isConnected() { reload() }
     }
 
     static func setVerifiedSession(_ session: UUID?) {

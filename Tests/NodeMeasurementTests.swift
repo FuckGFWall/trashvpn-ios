@@ -64,7 +64,13 @@ final class NodeMeasurementTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        XCTAssertFalse(VPNWidgetState.isConnected(in: root))
+        let now = Date(timeIntervalSinceReferenceDate: 100)
+        let deadline = now.addingTimeInterval(120)
+        XCTAssertEqual(VPNWidgetState.connectionStatus(in: root, now: now), .disconnected)
+        let connecting = root.appendingPathComponent("widget-connecting-until")
+        try Data(String(deadline.timeIntervalSinceReferenceDate).utf8).write(to: connecting)
+        XCTAssertEqual(VPNWidgetState.connectionStatus(in: root, now: now), .connecting(until: deadline))
+        XCTAssertEqual(VPNWidgetState.connectionStatus(in: root, now: deadline), .disconnected)
 
         let runtime = ActiveTunnelState(sessionID: UUID(), startedAt: Date(), endpoint: WARPEndpoint.fixtures[0],
                                         settings: UserSettings().forProtocol(.wg), automatic: true)
@@ -78,6 +84,7 @@ final class NodeMeasurementTests: XCTestCase {
 
         try Data(runtime.sessionID.uuidString.utf8).write(to: verified)
         XCTAssertTrue(VPNWidgetState.isConnected(in: root))
+        XCTAssertEqual(VPNWidgetState.connectionStatus(in: root, now: now), .connected)
         try store.remove(sessionID: runtime.sessionID)
         XCTAssertFalse(VPNWidgetState.isConnected(in: root))
     }

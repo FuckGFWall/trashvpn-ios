@@ -656,6 +656,10 @@ final class Stage3DeviceTests: XCTestCase {
         app.activate()
         XCTAssertTrue(app.buttons["connectButton"].waitForExistence(timeout: 10))
         for _ in 0..<8 { XCTAssertEqual(progress.value as? String, "100%") }
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(progress.waitForExistence(timeout: 15))
+        XCTAssertEqual(progress.value as? String, "100%")
         app.buttons["automaticNode"].tap()
         connect(app)
         let location = app.descendants(matching: .any)["connectionLocation"].firstMatch
@@ -887,15 +891,15 @@ final class Stage3DeviceTests: XCTestCase {
         shot(app, "Compact DNS area and dropdown optimization level")
         fill(dns, "1.1.1.1\n8.8.8.8", app: app)
         let languages = [
-            ("English", "Settings", "Select node", "Language"),
-            ("繁體中文", "設置", "選擇節點", "語言"),
-            ("فارسی", "تنظیمات", "انتخاب گره", "زبان"),
-            ("简体中文", "设置", "选择节点", "语言")]
-        for (nativeName, title, homeTitle, languageTitle) in languages {
+            ("English", "Settings", "Select node"),
+            ("繁體中文", "設置", "選擇節點"),
+            ("فارسی", "تنظیمات", "انتخاب گره"),
+            ("简体中文", "设置", "选择节点")]
+        for (nativeName, title, homeTitle) in languages {
             openMenu("languagePicker", option: nativeName, app: app)
             app.buttons[nativeName].tap()
             XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5))
-            XCTAssertTrue(app.buttons["languagePicker"].label.contains(languageTitle))
+            XCTAssertEqual(app.buttons["languagePicker"].label, "Language, \(nativeName)")
             shot(app, "Settings language " + nativeName)
             if nativeName == "فارسی" {
                 XCTAssertGreaterThan(self.settingsBack(app).frame.midX, app.frame.midX)
@@ -1148,7 +1152,10 @@ final class Stage3DeviceTests: XCTestCase {
         let updated = app.staticTexts["routingUpdatedAt"]
         reveal(updated, app: app)
         XCTAssertNotEqual(updated.label, "尚未下载")
-        XCTAssertTrue(app.buttons["downloadRoutingRules"].exists)
+        let download = app.buttons["downloadRoutingRules"]
+        XCTAssertTrue(download.exists)
+        XCTAssertEqual(app.staticTexts["上次更新"].frame.midY, download.frame.midY, accuracy: 2)
+        XCTAssertGreaterThan(updated.frame.minY, download.frame.maxY)
         openMenu("routingRegionPicker", option: "伊朗", app: app)
         XCTAssertTrue(app.buttons["俄罗斯"].exists)
         app.buttons["伊朗"].tap()

@@ -17,6 +17,7 @@ Supported platforms: **iOS 15+, iPadOS 15+, and Apple silicon Macs**.
 
 - **Multiple WARP protocols**: WireGuard (WG), AmneziaWG (AWG), and MASQUE (HTTP/3).
 - **Automatic registration and endpoint optimization**: automatically prepares a WARP identity, discovers available endpoints, and tests them.
+- **Split and global routing modes**: switch regions in Settings, with support for China, Iran, and Russia.
 - **IPv4 / IPv6**: choose the address family used to reach WARP endpoints.
 - **Node management and export**: automatically tries nodes in stability order and verifies the VPN connection. Supports manual latency checks and exports node configurations in multiple formats.
 - **Multilingual support**: Simplified Chinese, Traditional Chinese, English, and Persian.

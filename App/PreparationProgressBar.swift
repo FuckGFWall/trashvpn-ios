@@ -32,8 +32,7 @@ struct PreparationProgressBar: View {
                             .offset(x: geometry.size.width - 14)
                     }.frame(height: 14)
                 }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: progress.fraction)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: complete)
+                .animation(animating ? .easeOut(duration: 0.25) : nil, value: progress.fraction)
             }.frame(height: 14)
             GeometryReader { geometry in
                 HStack { Spacer(); Text(LocalizedText("就绪").localized(in: language)).foregroundStyle(complete ? .green : .secondary) }

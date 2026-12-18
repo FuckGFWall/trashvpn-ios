@@ -18,6 +18,7 @@
 <ul dir="rtl" align="right">
   <li><strong>پروتکل‌های مختلف WARP:</strong> ‏WireGuard (WG)، ‏AmneziaWG (AWG) و MASQUE (HTTP/3).</li>
   <li><strong>ثبت‌نام و بهینه‌سازی خودکار نقاط اتصال:</strong> ایجاد خودکار هویت WARP، شناسایی نقاط اتصال در دسترس و آزمایش آن‌ها.</li>
+  <li><strong>حالت‌های مسیریابی تفکیکی و سراسری:</strong> امکان تغییر منطقه در تنظیمات؛ در حال حاضر چین، ایران و روسیه پشتیبانی می‌شوند.</li>
   <li><strong>IPv4 / IPv6:</strong> امکان انتخاب خانوادهٔ آدرس برای اتصال به نقاط ورودی WARP.</li>
   <li><strong>مدیریت و خروجی گرفتن از گره‌ها:</strong> تلاش برای اتصال به گره‌ها بر اساس پایداری و تأیید اتصال VPN، آزمایش دستی تأخیر و خروجی گرفتن از پیکربندی گره‌ها در چندین قالب.</li>
   <li><strong>پشتیبانی از چند زبان:</strong> چینی ساده‌شده، چینی سنتی، انگلیسی و فارسی.</li>
@@ -104,5 +105,3 @@ xcodebuild -project TrashVPN.xcodeproj -scheme TrashVPN \
   <li><a href="Vendor/THIRD_PARTY_LICENSES.md">Vendor/THIRD_PARTY_LICENSES.md</a></li>
   <li><a href="Vendor/ClashAdapter/LICENSE">Vendor/ClashAdapter/LICENSE</a></li>
 </ul>
-
-<p dir="rtl">هنگام بازتوزیع یا تغییر این پروژه، لطفاً GPL-3.0 و مجوزهای مربوط به تمام وابستگی‌های همراه آن را رعایت کنید.</p>

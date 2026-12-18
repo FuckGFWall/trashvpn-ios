@@ -516,9 +516,10 @@ final class VPNModel: ObservableObject {
         }
     }
 
-    func nodeName(_ endpoint: WARPEndpoint) -> String {
+    func nodeName(_ endpoint: WARPEndpoint, compact: Bool = false) -> String {
         let index = endpoints.firstIndex(of: endpoint).map { $0 + 1 } ?? 1
-        return "\(endpoint.kind.label)\(String(format: "%02d", index))"
+        let prefix = compact && endpoint.kind == .wwarp ? "W-in-W" : endpoint.kind.label
+        return "\(prefix)\(String(format: "%02d", index))"
     }
     var automaticEndpoint: WARPEndpoint {
         if active, displayAutomatic { return displaySelected }
@@ -832,7 +833,9 @@ final class VPNModel: ObservableObject {
         }
         if offlineSettingsRoot == nil { networkAccessPrimer.start() }
         if pendingAutoConnect == generation { Task { await connectAfterOptimizationIfReady() } }
-        else { startPreparation() }
+        else if progress.stage != .ready || scanning || resumablePreparation || restartOptimizationAfterDisconnect || !cacheIsFresh {
+            startPreparation()
+        }
         verifyRestoredTunnel()
         discardRetiredRoutingRules()
         refreshRoutingIfNeeded()
@@ -910,7 +913,9 @@ final class VPNModel: ObservableObject {
         case .connect:
             if active || connectionTask != nil { return true }
             guard cacheIsFresh, manager != nil, !scanning, !measuring, !switching else { return false }
-            await connect()
+            guard startConnection() != nil else { return false }
+            // Returning lets WidgetKit reload while the connection and verification finish.
+            if !foreground || UIApplication.shared.applicationState != .active { enteredBackground() }
         case .disconnect:
             await switchingTask?.value
             if active || connectionTask != nil {
@@ -938,20 +943,26 @@ final class VPNModel: ObservableObject {
     }
 
     func connect() async {
-        guard !preparingApp, !authorizingVPN, connectionTask == nil, !scanning, !measuring, !switching, !disconnectingForOptimization, !active else { return }
-        guard cacheIsFresh, let cache else { startPreparation(); return }
+        await startConnection()?.value
+    }
+
+    private func startConnection() -> Task<Void, Never>? {
+        guard !preparingApp, !authorizingVPN, connectionTask == nil, !scanning, !measuring, !switching, !disconnectingForOptimization, !active else { return nil }
+        guard cacheIsFresh, let cache else { startPreparation(); return nil }
         let automatic = automaticSelection
         let candidates = automatic ? CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements) : [selected]
-        guard let first = candidates.first else { return }
+        guard let first = candidates.first else { return nil }
         selected = first
         hideOptimizationStatus = true
         completedOptimizationStage = nil
         connectionProgress = "正在连接"
         stoppingConnection = false
         authorizingVPN = true
-        connectionTask = Task { [self] in
+        if #available(iOS 17.0, *) { VPNWidgetState.beginConnecting() }
+        let task = Task { [self] in
             defer {
                 authorizingVPN = false; connectionTask = nil; connectionProgress = nil
+                if #available(iOS 17.0, *) { VPNWidgetState.endConnecting() }
                 endBackgroundExecution()
                 if !active && errorMessage == nil { startPreparation() }
             }
@@ -965,7 +976,8 @@ final class VPNModel: ObservableObject {
                 if !Task.isCancelled { fail(error) }
             }
         }
-        await connectionTask?.value
+        connectionTask = task
+        return task
     }
 
     private func waitForTunnel() async throws {
@@ -997,6 +1009,7 @@ final class VPNModel: ObservableObject {
 
     func disconnect() {
         pendingAutoConnect = nil; measurementTask?.cancel(); connectionTask?.cancel()
+        if #available(iOS 17.0, *) { VPNWidgetState.endConnecting() }
         invalidateVerification(); stopUnverifiedConnection()
         message = "正在断开隧道"
     }
@@ -1240,7 +1253,7 @@ extension VPNModel {
                     scheduleRoutingSync()
                 }
                 UserDefaults.standard.set(Date().addingTimeInterval(Self.routingRefreshInterval), forKey: routingCheckKey(region))
-                routingUpdateProgress = .init(title: snapshot == nil ? "路由规则已是最新" : "路由规则已更新", fraction: nil)
+                routingUpdateProgress = nil
             } catch {
                 guard routingJob?.id == id, settings.routing.region == region else { return }
                 if Task.isCancelled {

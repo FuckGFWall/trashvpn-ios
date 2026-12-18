@@ -14,6 +14,7 @@ struct SettingsView: View {
     @State private var timeout: String
     @State private var strengthPosition: Double
     @State private var adjustingStrength = false
+    @State private var strengthFeedback = UISelectionFeedbackGenerator()
     @State private var validationError: String?
     @State private var exportFormat: NodeExportFormat = .clash
     @State private var exportCount = 0
@@ -52,8 +53,9 @@ struct SettingsView: View {
                             else { Text(t(LocalizedText(theme.label))) }
                         }
                     }
-                } label: { menuLabel("主题", value: t(LocalizedText(model.settings.theme.label))) }
+                } label: { menuLabel(t("主题"), value: t(LocalizedText(model.settings.theme.label))) }
                     .accessibilityIdentifier("themePicker")
+                let languageTitle = "Language"
                 Menu {
                     ForEach(AppLanguage.supported) { language in
                         Button { setting(\.language).wrappedValue = language } label: {
@@ -61,9 +63,9 @@ struct SettingsView: View {
                             else { Text(languageName(language)) }
                         }
                     }
-                } label: { menuLabel("语言", value: languageName(model.settings.language)) }
+                } label: { menuLabel(languageTitle, value: languageName(model.settings.language)) }
                     .accessibilityIdentifier("languagePicker")
-                    .accessibilityLabel(t("语言") + ", " + languageName(model.settings.language))
+                    .accessibilityLabel(languageTitle + ", " + languageName(model.settings.language))
             } header: { Label(t("外观"), systemImage: "paintpalette") }
             Section {
                 VStack(alignment: .leading, spacing: 8) {
@@ -73,17 +75,18 @@ struct SettingsView: View {
                         Text(t(LocalizedText(selectedStrength.label))).foregroundStyle(.tint)
                             .accessibilityIdentifier("strengthValue")
                     }
-                    Slider(value: $strengthPosition, in: 0...2, step: 1) { editing in
+                    Slider(value: Binding(get: { strengthPosition }, set: updateStrengthPosition), in: 0...2) { editing in
                         adjustingStrength = editing
-                        if !editing { saveStrength() }
+                        if editing { strengthFeedback.prepare() }
+                        else { saveStrength() }
                     }
                     .accessibilityLabel(t("优选强度"))
                     .accessibilityValue(t(LocalizedText(selectedStrength.label)))
                     .accessibilityIdentifier("strengthSlider")
                     .accessibilityAdjustableAction { direction in
                         switch direction {
-                        case .increment: strengthPosition = min(2, strengthPosition + 1)
-                        case .decrement: strengthPosition = max(0, strengthPosition - 1)
+                        case .increment: updateStrengthPosition(min(2, strengthPosition + 1))
+                        case .decrement: updateStrengthPosition(max(0, strengthPosition - 1))
                         @unknown default: return
                         }
                         saveStrength()
@@ -286,20 +289,14 @@ struct SettingsView: View {
                 .accessibilityIdentifier("routingRegionPicker")
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 12) {
-                    let date = model.routingLastUpdated?.formatted(.dateTime.year().month().day().locale(model.settings.language.locale))
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(t("上次更新"))
-                        Text(date ?? t("尚未下载")).foregroundStyle(.secondary).font(.caption)
-                            .accessibilityIdentifier("routingUpdatedAt")
-                    }
+                    Text(t("上次更新"))
                     Spacer()
-                    Button { model.downloadRoutingRules() } label: {
-                        Label(t("下载"), systemImage: "arrow.down.circle").font(.subheadline)
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(model.routingDownloading)
-                    .accessibilityIdentifier("downloadRoutingRules")
+                    Button(t("下载")) { model.downloadRoutingRules() }
+                        .buttonStyle(.borderless)
+                        .disabled(model.routingDownloading)
+                        .accessibilityIdentifier("downloadRoutingRules")
                 }
+                .padding(.vertical, 8)
                 if let update = model.routingUpdateProgress {
                     Text(t(update.title)).font(.caption).foregroundStyle(.secondary)
                         .accessibilityIdentifier("routingDownloadStatus")
@@ -310,6 +307,11 @@ struct SettingsView: View {
                             ProgressView().progressViewStyle(.linear).accessibilityIdentifier("routingDownloadProgress")
                         }
                     }
+                } else {
+                    let date = model.routingLastUpdated?.formatted(.dateTime.year().month().day().locale(model.settings.language.locale))
+                    Text(date ?? t("尚未下载"))
+                        .font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("routingUpdatedAt")
                 }
             }
         } header: {
@@ -350,7 +352,15 @@ struct SettingsView: View {
     private var selectedStrength: UserSettings.Strength {
         UserSettings.Strength.allCases[min(2, max(0, Int(strengthPosition.rounded())))]
     }
+    private func updateStrengthPosition(_ position: Double) {
+        let previous = selectedStrength
+        strengthPosition = position
+        guard selectedStrength != previous else { return }
+        strengthFeedback.selectionChanged()
+        strengthFeedback.prepare()
+    }
     private func saveStrength() {
+        strengthPosition.round()
         guard model.settings.strength != selectedStrength else { return }
         var value = model.settings; value.strength = selectedStrength; apply(value)
     }
@@ -364,11 +374,11 @@ struct SettingsView: View {
                     else { Text(label(choice)) }
                 }
             }
-        } label: { menuLabel(title, value: label(selection.wrappedValue)) }
+        } label: { menuLabel(t(title), value: label(selection.wrappedValue)) }
     }
-    private func menuLabel(_ title: LocalizedText, value: String) -> some View {
+    private func menuLabel(_ title: String, value: String) -> some View {
         HStack(spacing: 12) {
-            Text(t(title)).foregroundStyle(Color.primary)
+            Text(verbatim: title).foregroundStyle(Color.primary)
             Spacer(minLength: 12)
             Text(value).lineLimit(1).fixedSize(horizontal: true, vertical: false).foregroundStyle(.tint)
             Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.tint)

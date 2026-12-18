@@ -2,12 +2,12 @@ import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var model: VPNModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var legacyShowSettings = false
     @State private var path: [Destination] = []
     private enum Destination: Hashable { case settings }
     private var showSettings: Bool { legacyShowSettings || !path.isEmpty }
     @ScaledMetric(relativeTo: .caption) private var flagFontSize: CGFloat = 17
-    @ScaledMetric(relativeTo: .caption) private var flagBaselineOffset: CGFloat = 2
     @ScaledMetric(relativeTo: .footnote) private var menuGroupWidth: CGFloat = 276
     private let orange = Color(red: 1, green: 0.38, blue: 0.08)
     private let connectionCard = RoundedRectangle(cornerRadius: 28)
@@ -73,7 +73,20 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Text("TrashVPN").font(.system(size: 22, weight: .bold, design: .rounded))
+                    HStack(spacing: 0) {
+                        Text(verbatim: "Trash")
+                        Text(verbatim: "VPN")
+                            .overlay {
+                                Text(verbatim: "VPN").foregroundStyle(orange)
+                                    .opacity(model.connected ? 1 : 0)
+                            }
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 1.25), value: model.connected)
+                    }
+                    .environment(\.layoutDirection, .leftToRight)
+                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                    .foregroundStyle(.primary)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("TrashVPN")
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
@@ -142,12 +155,7 @@ struct ContentView: View {
     private var connectionInfo: some View {
         HStack {
             if model.connected {
-                connectedLocation
-                Spacer(minLength: 8)
-                HStack(spacing: 5) {
-                    Image(systemName: "timer").accessibilityHidden(true)
-                    latencyValue(model.connectionLatency, identifier: "connectionLatency")
-                }
+                connectedInfo
             } else {
                 Label(model.selected.kind.detail, systemImage: "lock.shield")
                 Spacer()
@@ -156,23 +164,37 @@ struct ContentView: View {
         }.font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var connectedLocation: some View {
+    private var connectedInfo: some View {
         let location = model.connectionLocation
-        return HStack(spacing: 12) {
-            if let location {
-                Text(verbatim: location.flag)
-                    .font(.system(size: flagFontSize))
-                    .offset(y: flagBaselineOffset)
-            } else {
-                Image(systemName: "flag")
+        return HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "globe")
+                if let location {
+                    Text(verbatim: location.flag)
+                        .font(.system(size: flagFontSize))
+                } else {
+                    Text(verbatim: "—")
+                }
             }
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .accessibilityHidden(true)
+
             HStack(spacing: 5) {
                 Image(systemName: "server.rack")
                 Text(verbatim: location?.colo ?? "—").monospacedDigit()
             }
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .accessibilityHidden(true)
+
+            HStack(spacing: 5) {
+                Image(systemName: "timer").accessibilityHidden(true)
+                latencyValue(model.connectionLatency, identifier: "connectionLatency")
+            }
+            .frame(minWidth: 0, maxWidth: .infinity)
         }
         .lineLimit(1)
-        .accessibilityElement(children: .ignore)
+        .minimumScaleFactor(0.75)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel(location?.localizedLabel(in: model.settings.language) ?? t("连接位置暂不可用"))
         .accessibilityIdentifier("connectionLocation")
     }
@@ -181,9 +203,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 if let title = model.homeProgressTitle {
-                    Text(title).font(.caption).lineLimit(1).minimumScaleFactor(0.65)
-                        .frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
-                        .accessibilityIdentifier("progressStage")
+                    ProgressTitle(title: title).layoutPriority(1)
                 } else {
                     Spacer(minLength: 0)
                 }
@@ -193,6 +213,8 @@ struct ContentView: View {
                     .fixedSize().disabled(!model.canOptimize).accessibilityIdentifier("scanButton")
             }
             PreparationProgressBar(progress: model.progress, running: model.scanning, language: model.settings.language)
+                .opacity(model.hasLoadedVPNStatus ? 1 : 0)
+                .accessibilityHidden(!model.hasLoadedVPNStatus)
             if model.showsPreparationDetail {
                 Text(t(model.message)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("messageText")
@@ -214,7 +236,7 @@ struct ContentView: View {
                 Button { model.chooseAutomatic() } label: {
                     nodeRow(title: "自动选择", checked: model.displayAutomatic, titleColor: orange) {
                         if model.endpoints.contains(model.automaticEndpoint) {
-                            nodeLabel(t(LocalizedText(model.nodeName(model.automaticEndpoint))), color: orange)
+                            nodeLabel(t(LocalizedText(model.nodeName(model.automaticEndpoint, compact: true))), color: orange)
                                 .accessibilityIdentifier("automaticNodeName")
                         }
                     }
@@ -222,7 +244,7 @@ struct ContentView: View {
                     .accessibilityValue(t(model.displayAutomatic ? "已选择" : "未选择"))
                 ForEach(Array(model.endpoints.enumerated()), id: \.element.id) { index, endpoint in
                     Button { model.chooseNode(endpoint) } label: {
-                        nodeRow(title: LocalizedText(model.nodeName(endpoint)), checked: !model.displayAutomatic && model.displaySelected == endpoint) {
+                        nodeRow(title: LocalizedText(model.nodeName(endpoint, compact: true)), checked: !model.displayAutomatic && model.displaySelected == endpoint) {
                             latencyValue(model.latency(for: endpoint), busy: model.testingNodeIDs.contains(endpoint.id),
                                          identifier: "endpointLatency\(index)").frame(width: 70)
                         }
@@ -257,6 +279,46 @@ struct ContentView: View {
             }
         }.accessibilityElement(children: .ignore).accessibilityLabel(accessibilityValue)
             .accessibilityValue(accessibilityValue).accessibilityIdentifier(identifier)
+    }
+}
+
+private struct ProgressTitle: View {
+    let title: String
+    @State private var textWidth: CGFloat = 0
+
+    var body: some View {
+        Text(verbatim: " ").hidden()
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .overlay {
+                GeometryReader { geometry in
+                    Text(verbatim: title).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                        .background {
+                            GeometryReader { text in
+                                Color.clear.preference(key: WidthKey.self, value: text.size.width)
+                            }
+                        }
+                        .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
+                        .mask {
+                            HStack(spacing: 0) {
+                                Rectangle()
+                                if textWidth > geometry.size.width {
+                                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                                        .frame(width: min(18, geometry.size.width))
+                                }
+                            }
+                        }
+                }
+            }
+            .font(.caption)
+            .onPreferenceChange(WidthKey.self) { textWidth = $0 }
+            .accessibilityRepresentation {
+                Text(verbatim: title).accessibilityIdentifier("progressStage")
+            }
+    }
+
+    private struct WidthKey: PreferenceKey {
+        static let defaultValue: CGFloat = 0
+        static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
     }
 }
 
