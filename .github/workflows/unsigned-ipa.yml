@@ -1,0 +1,68 @@
+name: Publish unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check build number
+        id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          build=$(awk '/^[[:space:]]*CURRENT_PROJECT_VERSION:/ {print $2; exit}' project.yml)
+          version=$(awk '/^[[:space:]]*MARKETING_VERSION:/ {print $2; exit}' project.yml)
+          [[ "$build" =~ ^[0-9]+$ && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          previous=0
+          if [[ "$EVENT_NAME" == push && "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+            previous=$(git show "$BEFORE:project.yml" | awk '/^[[:space:]]*CURRENT_PROJECT_VERSION:/ {print $2; exit}')
+            [[ "$previous" =~ ^[0-9]+$ ]]
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT_NAME" == workflow_dispatch ]] || (( 10#$build > 10#$previous )); then
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Prepare dependencies
+        if: steps.version.outputs.publish == 'true'
+        run: |
+          brew install xcodegen
+          bash Scripts/bootstrap.sh
+      - name: Build unsigned IPA
+        if: steps.version.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          xcodebuild -project TrashVPN.xcodeproj -scheme TrashVPN -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/trashvpn-build" \
+            CODE_SIGNING_ALLOWED=NO build
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          ditto "$RUNNER_TEMP/trashvpn-build/Build/Products/Release-iphoneos/TrashVPN.app" "$RUNNER_TEMP/ipa/Payload/TrashVPN.app"
+          cd "$RUNNER_TEMP/ipa"
+          zip -qry "$GITHUB_WORKSPACE/TrashVPN-unsigned.ipa" Payload
+      - name: Publish release
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ steps.version.outputs.build }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "build-$BUILD" TrashVPN-unsigned.ipa \
+            --target "$GITHUB_SHA" --title "TrashVPN $VERSION ($BUILD)" \
+            --notes 'Unsigned IPA for self-signing. Network Extension and App Groups require suitable signing entitlements.'
